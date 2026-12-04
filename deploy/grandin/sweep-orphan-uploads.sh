@@ -102,6 +102,25 @@ while IFS= read -r id; do
   workspace_ids+=("$id")
 done <<< "$workspace_rows"
 
+if $apply; then
+  if ! pending_rows=$("${psql_cmd[@]}" 2>/dev/null <<'SQL'
+SELECT (SELECT count(*) FROM workspace_object_purge)
+     + (SELECT count(*) FROM channel_media_pending_object);
+SQL
+); then
+    echo 'ERROR: could not check upstream purge work; no uploads removed' >&2
+    exit 2
+  fi
+  if [[ ! $pending_rows =~ ^[0-9]+$ ]]; then
+    echo 'ERROR: invalid upstream purge count; no uploads removed' >&2
+    exit 2
+  fi
+  if (( pending_rows > 0 )); then
+    echo "Upstream's purge worker still has files to clean up. The sweeper will not delete anything now." >&2
+    exit 2
+  fi
+fi
+
 kept=0
 for index in "${!directories[@]}"; do
   id=${directories[$index]}

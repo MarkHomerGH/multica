@@ -38,7 +38,27 @@ UNION ALL SELECT 'channel_typing_reaction', count(*) FROM channel_typing_reactio
 UNION ALL SELECT 'agent_runtime.qoder_cloud', count(*) FROM agent_runtime WHERE provider = 'qoder_cloud'
 UNION ALL SELECT 'workspace_invitation.pending', count(*) FROM workspace_invitation WHERE status = 'pending' AND expires_at > now()
 UNION ALL SELECT 'invariant.workspaces_over_one', GREATEST(count(*) - 1, 0) FROM workspace
-UNION ALL SELECT 'invariant.humans_over_one', GREATEST(count(DISTINCT user_id) - 1, 0) FROM member;
+UNION ALL SELECT 'invariant.humans_over_one', GREATEST(count(DISTINCT user_id) - 1, 0) FROM member
+UNION ALL SELECT 'wecom_install_session', count(*) FROM wecom_install_session
+UNION ALL SELECT 'weixin_login_session', count(*) FROM weixin_login_session
+UNION ALL SELECT 'weixin_account_state', count(*) FROM weixin_account_state
+UNION ALL SELECT 'channel_installation', count(*) FROM channel_installation
+UNION ALL SELECT 'workspace_composio_connection', count(*) FROM workspace_composio_connection
+UNION ALL SELECT 'agent_app', count(*) FROM agent_app
+UNION ALL SELECT 'app_action_rule', count(*) FROM app_action_rule
+UNION ALL SELECT 'app_action_request', count(*) FROM app_action_request
+UNION ALL SELECT 'app_tool_call', count(*) FROM app_tool_call
+UNION ALL SELECT 'workspace_app_setting', count(*) FROM workspace_app_setting
+UNION ALL SELECT 'app_tool_class_override', count(*) FROM app_tool_class_override
+UNION ALL SELECT 'remote_app_oauth_client', count(*) FROM remote_app_oauth_client
+UNION ALL SELECT 'remote_app_connection', count(*) FROM remote_app_connection
+UNION ALL SELECT 'data_encryption_key', count(*) FROM data_encryption_key
+UNION ALL SELECT 'agent.custom_env_sealed', count(*) FROM agent WHERE custom_env_sealed IS NOT NULL
+UNION ALL SELECT 'agent.custom_args_sealed', count(*) FROM agent WHERE custom_args_sealed IS NOT NULL
+UNION ALL SELECT 'agent.mcp_config_sealed', count(*) FROM agent WHERE mcp_config_sealed IS NOT NULL
+UNION ALL SELECT 'workspace_mcp_server.config_sealed', count(*) FROM workspace_mcp_server WHERE config_sealed IS NOT NULL
+UNION ALL SELECT 'invariant.guests', count(*) FROM member WHERE role = 'guest'
+UNION ALL SELECT 'invariant.live_users_over_one', GREATEST(count(*) - 1, 0) FROM "user" WHERE deleted_at IS NULL;
 SQL
 ); then
   echo 'ERROR: secret audit query failed' >&2
@@ -60,6 +80,26 @@ expected=(
   workspace_invitation.pending
   invariant.workspaces_over_one
   invariant.humans_over_one
+  wecom_install_session
+  weixin_login_session
+  weixin_account_state
+  channel_installation
+  workspace_composio_connection
+  agent_app
+  app_action_rule
+  app_action_request
+  app_tool_call
+  workspace_app_setting
+  app_tool_class_override
+  remote_app_oauth_client
+  remote_app_connection
+  data_encryption_key
+  agent.custom_env_sealed
+  agent.custom_args_sealed
+  agent.mcp_config_sealed
+  workspace_mcp_server.config_sealed
+  invariant.guests
+  invariant.live_users_over_one
 )
 found=()
 lines=0

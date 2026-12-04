@@ -46,7 +46,7 @@ uploads_root_q=$(printf '%q' "$UPLOADS_ROOT")
 "${uploads_cmd[@]}" "tar -C $uploads_root_q -cf - ." > "$set_dir/uploads.tar"
 printf 'Recording database counts\n'
 query() { printf '%s\n' "$1" | "${psql_cmd[@]}"; }
-for table in workspace issue comment attachment; do
+for table in workspace issue comment attachment doc doc_version doc_comment workspace_object_purge; do
   value=$(query "SELECT count(*) FROM $table;")
   [[ $value =~ ^[0-9]+$ ]] || { echo "FAIL: invalid $table count" >&2; exit 1; }
   printf -v "count_$table" '%s' "$value"
@@ -81,6 +81,10 @@ count.workspace=$count_workspace
 count.issue=$count_issue
 count.comment=$count_comment
 count.attachment=$count_attachment
+count.doc=$count_doc
+count.doc_version=$count_doc_version
+count.doc_comment=$count_doc_comment
+count.workspace_object_purge=$count_workspace_object_purge
 schema_migrations.max_version=$version
 daemon_state=$daemon_state
 MANIFEST

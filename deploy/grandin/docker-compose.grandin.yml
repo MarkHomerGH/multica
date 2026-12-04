@@ -7,6 +7,9 @@
 # tailnet host) come from the git-ignored .env and are REQUIRED (:?) so the stack
 # refuses to start without them.
 #
+# Theme store off via unparseable registry URL; collab, Connected Apps, WeChat, KMS off
+# (gate v0.14.1, conditions C5/C6).
+#
 # NOTE: upstream's compose does not pass ANALYTICS_DISABLED to the backend at all
 # (v0.6.1), so setting it in .env alone is a silent no-op. It is added here.
 
@@ -29,6 +32,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
       APP_ENV: production
       MULTICA_DEV_VERIFICATION_CODE: ""
+      ACCESS_ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env}
       # A2 telemetry / analytics
       DO_NOT_TRACK: "1"
       ANALYTICS_DISABLED: "1"
@@ -49,6 +53,23 @@ services:
       MULTICA_LLM_API_KEY: ""
       MULTICA_LLM_BASE_URL: ""
       MULTICA_PLUGIN_SECRET_KEY: ""
+      MULTICA_DATA_KEY_KMS_KEY_ID: ""
+      MULTICA_APPS_SECRET_KEY: ""
+      MULTICA_WEIXIN_SECRET_KEY: ""
+      COMPOSIO_API_KEY: ""
+      COLLAB_SECRET: ""
+      COLLAB_INTERNAL_URL: ""
+      GITHUB_APP_CLIENT_ID: ""
+      GITHUB_APP_CLIENT_SECRET: ""
+      DATABASE_REPLICA_URL: ""
+      AWS_ENDPOINT_URL: ""
+      LOCAL_UPLOAD_BASE_URL: ""
+      CLOUDFRONT_DOMAIN: ""
+      CLOUDFRONT_KEY_PAIR_ID: ""
+      CLOUDFRONT_PRIVATE_KEY: ""
+      SMTP_USERNAME: ""
+      SMTP_PASSWORD: ""
+      MULTICA_THEME_REGISTRY_URL: "off"
       MULTICA_LARK_SECRET_KEY: ""
       MULTICA_SLACK_SECRET_KEY: ""
       MULTICA_DINGTALK_SECRET_KEY: ""
@@ -65,7 +86,7 @@ services:
       GOOGLE_REDIRECT_URI: ""
       COOKIE_DOMAIN: ""
       MULTICA_TRUSTED_PROXIES: "127.0.0.1/32"
-      # A4 signup door: allowlist only, no open signup, no extra domains
+      # A4 sign-in and signup door: one account only, no open signup or domains
       ALLOW_SIGNUP: "false"
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env}
       ALLOWED_EMAIL_DOMAINS: ""
@@ -83,3 +104,4 @@ services:
       NEXT_PUBLIC_API_URL: ""
       NEXT_PUBLIC_WS_URL: ""
       DOCS_URL: ""
+      GOOGLE_ANALYTICS_ID: ""

@@ -101,7 +101,7 @@ if [[ $dry_run == true ]]; then
   printf 'PLAN: %sup -d --no-build backend\n' "$compose_plan"
   echo 'PLAN: wait up to 120s for http://127.0.0.1:18080/health'
   printf 'PLAN: %sup -d --no-build frontend\n' "$compose_plan"
-  echo 'PLAN: compare four row counts and max migration version with manifest.txt'
+  echo 'PLAN: compare eight row counts and max migration version with manifest.txt'
   echo 'PLAN: test one restored upload file per workspace with attachments'
   printf 'PLAN: %sdown -v\n' "$compose_plan"
   exit 0
@@ -129,7 +129,7 @@ echo 'PASS: backend health'
 manifest_value() { awk -v key="$1" 'index($0,key"=")==1 {print substr($0,length(key)+2); exit}' "$set_dir/manifest.txt"; }
 query() { printf '%s\n' "$1" | "${psql_cmd[@]}"; }
 failed=0
-for table in workspace issue comment attachment; do
+for table in workspace issue comment attachment doc doc_version doc_comment workspace_object_purge; do
   expected=$(manifest_value "count.$table")
   actual=$(query "SELECT count(*) FROM $table;")
   [[ $expected =~ ^[0-9]+$ && $actual =~ ^[0-9]+$ ]] || { echo "FAIL: invalid count for $table" >&2; exit 1; }

@@ -143,6 +143,16 @@ check_network_denied() {
 check 'daemon runs under sandbox-exec' success /bin/sh -c \
   'launchctl print system/com.markhomer.multica-agent-daemon | grep -Eq "program = /usr/bin/sandbox-exec" && launchctl print system/com.markhomer.multica-agent-daemon | grep -Eq "state = running"'
 check 'daemon process is running' success /usr/bin/pgrep -u multica-agent -f 'multica daemon start'
+for runtime_path in MULTICA_DEVIN_PATH MULTICA_AMP_PATH MULTICA_DROID_PATH MULTICA_ZCODE_PATH MULTICA_MUSE_PATH MULTICA_MUSEAPP_ENDPOINT; do
+  check "daemon plist omits $runtime_path" fail \
+    /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$runtime_path" "$DAEMON_PLIST"
+done
+AGENT_PATH=$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:PATH' "$DAEMON_PLIST")
+for runtime_binary in devin amp droid zcode; do
+  check "agent PATH omits $runtime_binary" fail \
+    run_as_agent_from "$WORKROOT" /usr/bin/env PATH="$AGENT_PATH" \
+      /bin/sh -c "command -v $runtime_binary"
+done
 check_daemon_log
 check 'pf enabled' success /bin/sh -c 'pfctl -s info | grep -q "Status: Enabled"'
 PF_RULES=$(pfctl -a multica-agent -sr | sed -E 's/[[:space:]]*=[[:space:]]*/ /g')
