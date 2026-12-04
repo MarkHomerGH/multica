@@ -407,6 +407,12 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	workspaceID := h.resolveWorkspaceID(r)
+	if slug := r.Header.Get("X-Workspace-Slug"); slug != "" && r.Header.Get("X-Actor-Source") != "task_token" {
+		if _, err := h.Queries.GetWorkspaceBySlug(r.Context(), slug); err != nil {
+			writeError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+	}
 
 	err := parseUploadForm(w, r)
 	if r.MultipartForm != nil {
@@ -419,6 +425,11 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeError(w, http.StatusBadRequest, "invalid multipart form")
 		}
+		return
+	}
+	if workspaceID == "" && (r.FormValue("issue_id") != "" || r.FormValue("comment_id") != "" ||
+		r.FormValue("chat_session_id") != "" || r.FormValue("task_id") != "") {
+		writeError(w, http.StatusBadRequest, "workspace context required for attachments")
 		return
 	}
 

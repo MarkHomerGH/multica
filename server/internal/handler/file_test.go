@@ -2008,3 +2008,98 @@ func TestIsDurablePublicURL(t *testing.T) {
 		})
 	}
 }
+
+func uploadFileGuardRequest(t *testing.T, fields map[string]string) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "guard-upload.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("guard upload")); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range fields {
+		if err := writer.WriteField(name, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/upload-file", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-User-ID", testUserID)
+	return req
+}
+
+func TestUploadFileRejectsUnknownWorkspaceSlugBeforeStorage(t *testing.T) {
+	storage := &mockStorage{}
+	oldStorage := testHandler.Storage
+	testHandler.Storage = storage
+	defer func() { testHandler.Storage = oldStorage }()
+
+	req := uploadFileGuardRequest(t, nil)
+	req.Header.Set("X-Workspace-Slug", "missing-workspace-slug")
+	req.Header.Set("X-Workspace-ID", testWorkspaceID)
+	rec := httptest.NewRecorder()
+	testHandler.UploadFile(rec, req)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "workspace not found") {
+		t.Fatalf("unknown slug = %d %s, want 404 workspace not found", rec.Code, rec.Body.String())
+	}
+	if len(storage.files) != 0 {
+		t.Fatalf("stored %d objects for unknown slug, want none", len(storage.files))
+	}
+}
+
+func TestUploadFileRequiresWorkspaceContextForAttachments(t *testing.T) {
+	for _, field := range []string{"issue_id", "comment_id", "chat_session_id", "task_id"} {
+		t.Run(field, func(t *testing.T) {
+			storage := &mockStorage{}
+			oldStorage := testHandler.Storage
+			testHandler.Storage = storage
+			defer func() { testHandler.Storage = oldStorage }()
+
+			req := uploadFileGuardRequest(t, map[string]string{field: "00000000-0000-0000-0000-000000000001"})
+			rec := httptest.NewRecorder()
+			testHandler.UploadFile(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "workspace context required for attachments") {
+				t.Fatalf("%s without workspace = %d %s, want 400 workspace context required for attachments", field, rec.Code, rec.Body.String())
+			}
+			if len(storage.files) != 0 {
+				t.Fatalf("stored %d objects for %s without workspace, want none", len(storage.files), field)
+			}
+		})
+	}
+}
+
+func TestUploadFileKnownWorkspaceSlugStillUploads(t *testing.T) {
+	storage := &mockStorage{}
+	oldStorage := testHandler.Storage
+	testHandler.Storage = storage
+	defer func() { testHandler.Storage = oldStorage }()
+
+	req := uploadFileGuardRequest(t, nil)
+	req.Header.Set("X-Workspace-Slug", handlerTestWorkspaceSlug)
+	rec := httptest.NewRecorder()
+	testHandler.UploadFile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("known slug = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var response AttachmentResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	if response.WorkspaceID != testWorkspaceID || response.ID == "" {
+		t.Fatalf("uploaded attachment = %+v, want workspace %s and an id", response, testWorkspaceID)
+	}
+	t.Cleanup(func() {
+		if _, err := testPool.Exec(context.Background(), `DELETE FROM attachment WHERE id = $1`, response.ID); err != nil {
+			t.Errorf("cleanup attachment: %v", err)
+		}
+	})
+	if len(storage.files) != 1 {
+		t.Fatalf("stored %d objects for known slug, want one", len(storage.files))
+	}
+}
