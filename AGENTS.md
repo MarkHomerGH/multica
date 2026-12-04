@@ -162,3 +162,28 @@ This repository is public. PR titles and descriptions, commit messages, code com
 - Security fixes describe the corrected behavior, not how to exploit the old one, its production scope, or how long it was exposed. An exploitable vulnerability whose fix is not deployed goes through [SECURITY.md](SECURITY.md), not a public PR or issue.
 - Squash merges use the PR title and description as the commit message on `main`. Put `Co-authored-by:` trailers that release notes should credit at the end of the description.
 - Before `gh pr create`, `gh pr edit`, or a push, reread the title, description, and commit messages against this section.
+
+
+## Waiting-on-Mark Filings (Grandin fork)
+
+When a session here reaches a decision only Mark can make, it files a Desk card at that moment with the **waiting-on-mark-filer** skill (canonical: homer-skills/waiting-on-mark-filer). The mechanical path is `/Users/mark/git-projects/homer-agents/bin/sam escalate` with all five evidence fields, `--kind blocking`, and a stable idempotency key.
+
+- Leave `--lane` at its default `dev`. The Desk and its verifier read only that lane, so a card filed under any other lane (including `multica`) never reaches Mark.
+- Write the card for Mark, not for the next AI. It opens with "What I need from you:" in plain words, then why it matters and how to answer. Codes, file paths and spec sections go in a closing "Background (for the AI)" part.
+- Tell Mark a card is on his Desk only after the verifier has passed it (up to 5 minutes).
+
+## Unattended Work (Grandin fork, house rule 2026-11-09)
+
+Before any overnight or long-running stretch (Ringer runs, judge rounds, long suites), write a resume-state file in the session scratchpad and schedule a ~20-minute heartbeat that reads it and resumes. Tell Mark the limit (the heartbeat dies if the session closes) and delete it when the work is done or waiting on him. Canonical rule: homer-skills `CONVENTIONS.md`, "Unattended work". Added after the homer-agents TASK-53 overnight stall.
+
+## Model and Effort (Grandin fork, house rule 2026-11-10)
+
+Every job, script or review lane that calls a paid AI model names its model type and its effort level explicitly; never rely on a tool's default, because defaults change in updates. The version may float within the type. Exception: judges, graders and scored panels pin the exact version, so results stay comparable over time. Canonical rule: homer-skills `CONVENTIONS.md`, "Name the model and the effort level in every paid AI job" (Mark's wording, 2026-11-10).
+
+## Practitioner review — Nate Jones persona (pointer — house rule 2026-11-22)
+
+Every new idea, design or spec worth building gets a review from the Nate Jones persona connector (`ask_nate`) before it is built, alongside the model reviewers, never instead of them. Send generic material only, with made-up examples: never NDA-level or confidential material (deal, target, seller, client or company names; financials, contract terms; document, call, email or database contents), never personal identification of Mark or anyone else (names, contact details, health, family, personal finances, or anything that would identify him, his businesses or the people he works with), and never secrets or internal identifiers (keys, file paths, card or task ids). Generic business shape is allowed and helps: the kind and size of business, the user's role and skill level, and the type of deal or workflow, without names, numbers or terms. When in doubt, leave it out; if the question cannot be asked without it, tell Mark instead. Canonical rule: homer-skills `CONVENTIONS.md`, "Practitioner review on every idea, design and spec" (Mark, 2026-11-22: "not to share NDA level information or personal info"; "We can give generic business shape needs to Nate to help provide context just not personal identification or NDA deal info").
+
+## Board cards and repo tasks link both ways (Grandin fork, Mark's ruling 2026-10-31)
+
+The Multica board is Mark's one view across repos; this fork keeps no task list of its own (its work items live in homer-workspace), so the homer-workspace task list is the build record. Numbers don't match and aren't meant to: one card can need several tasks, and internal tasks need no card. A board card for work in this repo carries the `repo: multica-fork` label and names its build tasks on a line `Build tasks: homer-workspace TASK-N`; each such task's description opens with `Board card: SYN-N.` A session that creates a task for an existing card adds it to the card in the same session (read the full description with `multica issue get <KEY>`, append, then `multica issue update <KEY> --description-file <file> --no-start`; never comment on an agent-assigned card, because that wakes the agent). The card's status stays Mark's call. Decisions go to the Desk, never the board. Canonical rule: homer-skills `CONVENTIONS.md`, "Board cards and repo tasks link both ways".
