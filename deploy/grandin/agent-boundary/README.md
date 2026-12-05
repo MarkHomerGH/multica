@@ -48,9 +48,14 @@ The profile itself uses only `HOME`, `WORKROOT`, and `TMP` parameters for
 agent-specific paths. The daemon starts in HOME; the proof runs most agent
 probes from `multica_workspaces`, with OpenCode and task temp directory probes
 from HOME.
-`MULTICA_DAEMON_AUTO_RELOAD` controls a separate self-restart after a binary
-swap; it is distinct from `MULTICA_DAEMON_AUTO_UPDATE` and is not set in the
-plist. The new Devin, Amp, Droid, ZCode, and Muse runtime paths and endpoints
+The plist sets `MULTICA_DAEMON_AUTO_RELOAD=false`. A self-restart after a binary
+swap leaves launchd's supervision. After installing a new `multica` binary,
+restart the LaunchDaemon with `bootout` and `bootstrap`, not `kickstart`, then
+run `proof-test.sh`. The plist also sets `MULTICA_OPENCODE_TRANSPORT=run`.
+The ACP transport's `session/new` failed inside the sandbox during the v0.14.1
+upgrade on 2026-12-04; revisit it only with a sandboxed test card.
+
+The new Devin, Amp, Droid, ZCode, and Muse runtime paths and endpoints
 stay unset until their sandbox behavior has been reviewed.
 
 The proof reads `TMPDIR` from the installed daemon plist to use the same

@@ -143,6 +143,12 @@ check_network_denied() {
 check 'daemon runs under sandbox-exec' success /bin/sh -c \
   'launchctl print system/com.markhomer.multica-agent-daemon | grep -Eq "program = /usr/bin/sandbox-exec" && launchctl print system/com.markhomer.multica-agent-daemon | grep -Eq "state = running"'
 check 'daemon process is running' success /usr/bin/pgrep -u multica-agent -f 'multica daemon start'
+check 'daemon plist sets MULTICA_DAEMON_AUTO_UPDATE=false' success /bin/sh -c \
+  '[ "$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:MULTICA_DAEMON_AUTO_UPDATE" "$1")" = false ]' sh "$DAEMON_PLIST"
+check 'daemon plist sets MULTICA_DAEMON_AUTO_RELOAD=false' success /bin/sh -c \
+  '[ "$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:MULTICA_DAEMON_AUTO_RELOAD" "$1")" = false ]' sh "$DAEMON_PLIST"
+check 'daemon plist sets MULTICA_OPENCODE_TRANSPORT=run' success /bin/sh -c \
+  '[ "$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:MULTICA_OPENCODE_TRANSPORT" "$1")" = run ]' sh "$DAEMON_PLIST"
 for runtime_path in MULTICA_DEVIN_PATH MULTICA_AMP_PATH MULTICA_DROID_PATH MULTICA_ZCODE_PATH MULTICA_MUSE_PATH MULTICA_MUSEAPP_ENDPOINT; do
   check "daemon plist omits $runtime_path" fail \
     /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$runtime_path" "$DAEMON_PLIST"

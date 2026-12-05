@@ -21,7 +21,9 @@
     <key>TMPDIR</key><string>__MULTICA_AGENT_TMP__</string>
     <key>MULTICA_AGENT_TEMP_BASE</key><string>/Users/multica-agent/.t</string>
     <key>MULTICA_DAEMON_AUTO_UPDATE</key><string>false</string>
+    <key>MULTICA_DAEMON_AUTO_RELOAD</key><string>false</string>
     <key>MULTICA_OPENCODE_PATH</key><string>/usr/local/multica-agent/bin/opencode</string>
+    <key>MULTICA_OPENCODE_TRANSPORT</key><string>run</string>
     <key>MULTICA_OPENCODE_MODEL</key><string>ollama/qwen3.6:35b</string>
     <key>OPENCODE_DISABLE_AUTOUPDATE</key><string>true</string>
     <key>OPENCODE_DISABLE_SHARE</key><string>true</string>
