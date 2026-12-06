@@ -51,6 +51,8 @@ LABEL=com.markhomer.multica-research-daemon
 DAEMON_PLIST=/Library/LaunchDaemons/$LABEL.plist
 BOOT_LABEL=com.markhomer.pf-multica-research
 BOOT_PLIST=/Library/LaunchDaemons/$BOOT_LABEL.plist
+SELF_REFRESH=/usr/local/multica-research/bin/pf-self-refresh.sh
+SELF_ADDRS=/usr/local/multica-research-proxy/run/self-addrs.txt
 PROXY_LABEL=com.markhomer.multica-research-proxy
 PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
 PROXY_PROFILE=/usr/local/multica-research-proxy/multica-research-proxy.sb
@@ -193,7 +195,8 @@ if [[ $MODE == complete ]]; then
   run rm -f "$PROXY_PLIST" "$PROXY_PROFILE"
   say "launchctl bootout system/$BOOT_LABEL (not-loaded tolerated)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
-  run rm -f "$BOOT_PLIST"
+  # The boot job's refresh loop and the self-address file it kept current.
+  run rm -f "$BOOT_PLIST" "$SELF_REFRESH" "$SELF_ADDRS"
 
   # Remove only the exact research stanza and its two marker comments. A
   # saved whole pf.conf from install time is never restored: another owner's
@@ -226,6 +229,9 @@ fi
 if has boot-job-bootstrapped; then
   say "launchctl bootout system/$BOOT_LABEL (this attempt bootstrapped it)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
+  # The self-address file that boot job wrote (install refuses to start
+  # while the boot job is loaded, so no other writer keeps it current).
+  run rm -f "$SELF_ADDRS"
 fi
 
 # Installed files, newest first: put back what each replaced, or remove it.
@@ -233,7 +239,7 @@ if has files-installed.txt; then
   FILES=()
   while IFS= read -r dest; do
     case $dest in
-      "$PROFILE"|"$START"|"$DAEMON_PLIST"|"$BOOT_PLIST"|"$PROXY_PLIST"|"$PROXY_PROFILE") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
+      "$PROFILE"|"$START"|"$SELF_REFRESH"|"$DAEMON_PLIST"|"$BOOT_PLIST"|"$PROXY_PLIST"|"$PROXY_PROFILE") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
       *) echo "ignoring unexpected path in files-installed.txt: $dest" >&2 ;;
     esac
   done < "$RECEIPT/files-installed.txt"
@@ -287,4 +293,4 @@ fi
 if has proxy-job-bootstrapped; then
   echo 'research proxy: stopped (this attempt had started it)'
 fi
-echo 'directories install.sh created (account state dirs, the start log dir) and the proxy launchd log remain; they hold no wall state'
+echo 'directories install.sh created (account state dirs, the start log dir, the self-address dir) and the launchd logs remain; they hold no wall state'

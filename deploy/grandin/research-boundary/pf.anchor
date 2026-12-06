@@ -5,5 +5,6 @@ block return out quick proto { tcp, udp } user multica-research
 pass in quick on lo0 proto tcp from any to 127.0.0.1 port __RESEARCH_PROXY_PORT__ user multica-research-proxy
 block return out quick proto tcp from any to <research_proxy_self> user multica-research-proxy
 block return out quick proto tcp from any to <research_proxy_private> user multica-research-proxy
+block return in quick proto { tcp, udp } user multica-research-proxy
 pass out quick proto tcp from any to any port 443 user multica-research-proxy
 block return out quick proto { tcp, udp } user multica-research-proxy

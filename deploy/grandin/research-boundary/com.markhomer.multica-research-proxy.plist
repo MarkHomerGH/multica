@@ -5,17 +5,20 @@
   (HTTPS to public addresses only). launchd starts it directly as
   multica-research-proxy, an account other than multica-research, inside its
   own default-deny Seatbelt profile (multica-research-proxy.sb: reads only its
-  interpreter, standard library and program, writes only its decision log,
-  listens only on the loopback port, connects only to port 443 and
-  mDNSResponder). install.sh substitutes __RESEARCH_PROXY_PORT__. The
-  profile, interpreter and program are root-owned; -s and -E keep the user
+  interpreter, standard library, program and the self-address file, writes
+  only its decision log, listens only on the loopback port, connects only to
+  port 443 and mDNSResponder). install.sh substitutes __RESEARCH_PROXY_PORT__.
+  The profile, interpreter and program are root-owned; -s and -E keep the user
   site and every PYTHON* variable out (not -I: the program imports its own
-  modules from its directory). KeepAlive is true: the proxy holds no limit,
-  token or state, so a restart weakens nothing, and while it is down the agent
-  simply has no web access; launchd waits ThrottleInterval seconds between
-  restarts, so a crash loop cannot spin. Its decisions go to egress.jsonl
-  (destinations only); launchd's own stdout/stderr for it go to the
-  root-owned research log directory, never into a directory the proxy
+  modules from its directory). --self-addrs names the list of this machine's
+  own addresses that the root pf boot job (pf-self-refresh.sh) rewrites every
+  60 s; the proxy refuses every lookup while that file is missing, a symlink,
+  malformed, empty or older than 300 s. KeepAlive is true: the proxy holds no
+  limit, token or state, so a restart weakens nothing, and while it is down
+  the agent simply has no web access; launchd waits ThrottleInterval seconds
+  between restarts, so a crash loop cannot spin. Its decisions go to
+  egress.jsonl (destinations only); launchd's own stdout/stderr for it go to
+  the root-owned research log directory, never into a directory the proxy
   account owns.
 -->
 <plist version="1.0"><dict>
@@ -40,6 +43,8 @@
     <string>127.0.0.1:__RESEARCH_PROXY_PORT__</string>
     <string>--log</string>
     <string>/Library/Logs/multica-research-proxy/egress.jsonl</string>
+    <string>--self-addrs</string>
+    <string>/usr/local/multica-research-proxy/run/self-addrs.txt</string>
   </array>
   <key>WorkingDirectory</key><string>/var/empty</string>
   <key>Umask</key><integer>23</integer>

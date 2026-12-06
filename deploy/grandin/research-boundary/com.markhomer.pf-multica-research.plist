@@ -4,11 +4,15 @@
      (macOS's own com.apple.pfctl does that at boot): it only enables pf and
      loads this boundary's anchor file into the multica-research anchor, so it
      cannot replace the main ruleset or any other owner's anchor. Both steps
-     must succeed (&&), so a failed enable is a failed job. Then it stays
-     running and, every 60 seconds, refills the anchor's research_proxy_self
-     table from pf's `self` (every address on every interface right now), so
-     the proxy account's block of this machine's own addresses follows DHCP,
-     SLAAC and VPN address changes; that touches only this one table. -->
+     must succeed (&&), so a failed enable is a failed job. Then it execs the
+     root-owned pf-self-refresh.sh, which stays running and, right away and
+     every 60 seconds, writes this machine's interface addresses to
+     /usr/local/multica-research-proxy/run/self-addrs.txt (the file the proxy
+     reads with --self-addrs) and then refills the anchor's research_proxy_self
+     table from that same file, so the proxy account's block of this machine's
+     own addresses follows DHCP, SLAAC and VPN address changes; that touches
+     only this one table. Its log (failures and recoveries only) is in the
+     root-owned research log directory. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -17,9 +21,13 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>/sbin/pfctl -E &amp;&amp; /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research &amp;&amp; while /bin/sleep 60; do /sbin/pfctl -q -a multica-research -t research_proxy_self -T replace self; done</string>
+    <string>/sbin/pfctl -E &amp;&amp; /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research &amp;&amp; exec /bin/bash /usr/local/multica-research/bin/pf-self-refresh.sh</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/multica-research/pf-boot.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/multica-research/pf-boot.log</string>
 </dict>
 </plist>

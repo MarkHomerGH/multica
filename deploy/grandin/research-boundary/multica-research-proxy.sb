@@ -1,12 +1,12 @@
 ;; Grandin research wall proxy (spec v0.8 section 7): the Seatbelt profile the
 ;; proxy runs under, as multica-research-proxy, inside its LaunchDaemon
 ;; (com.markhomer.multica-research-proxy). Default deny. A compromised proxy
-;; process may read only its interpreter, the standard library, its program
-;; and system libraries; write only its decision log directory; listen only on
-;; its loopback port; connect only to TCP port 443 (pf narrows that further to
-;; public addresses that are not this machine's) and to mDNSResponder's socket
-;; for name lookups. No fork, no exec of anything but its own interpreter, no
-;; other Unix-domain socket, no Mach service.
+;; process may read only its interpreter, the standard library, its program,
+;; the self-address file and system libraries; write only its decision log
+;; directory; listen only on its loopback port; connect only to TCP port 443
+;; (pf narrows that further to public addresses that are not this machine's)
+;; and to mDNSResponder's socket for name lookups. No fork, no exec of anything
+;; but its own interpreter, no other Unix-domain socket, no Mach service.
 ;;
 ;; Parameters (sandbox-exec -D, fixed in the root-owned plist):
 ;;   VENV     /usr/local/multica-research-proxy/venv
@@ -65,12 +65,20 @@
 (allow file-read* (subpath (param "VENV")))
 (allow file-read* (subpath (param "APP")))
 
+;; The self-address file (--self-addrs): this machine's own addresses, which
+;; the proxy refuses to connect to, rewritten every 60 s by the root pf boot
+;; job (pf-self-refresh.sh, root:wheel 0644). Exactly that one file, read-only;
+;; its directory can be looked up, not listed.
+(allow file-read-metadata (literal "/usr/local/multica-research-proxy/run"))
+(allow file-read* (literal "/usr/local/multica-research-proxy/run/self-addrs.txt"))
+
 ;; The only writable place: the decision log directory.
 (allow file-read* file-write* (subpath (param "LOG_DIR")))
 
 ;; Network: listen on the loopback port, accept the research agent's
 ;; connections there, connect out to TCP 443 only. pf's proxy-account rules
-;; then refuse this machine's own addresses and every private, loopback,
+;; then refuse inbound connections to any other socket it opens, and outbound
+;; connections to this machine's own addresses and every private, loopback,
 ;; link-local, tailnet and IPv4-embedding IPv6 range.
 (allow network-bind (local tcp "localhost:__RESEARCH_PROXY_PORT__"))
 (allow network-inbound (local tcp "localhost:__RESEARCH_PROXY_PORT__"))

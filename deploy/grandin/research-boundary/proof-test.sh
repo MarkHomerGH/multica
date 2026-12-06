@@ -54,10 +54,12 @@ ROOT=/usr/local/multica-research
 BIN=$ROOT/bin
 PROFILE=$ROOT/multica-research.sb
 START=$BIN/start-research-daemon.sh
+SELF_REFRESH=$BIN/pf-self-refresh.sh
 TOKEN_DIR=$ROOT/etc
 TOKEN_FILE=$TOKEN_DIR/claude-token
 LABEL=com.markhomer.multica-research-daemon
 DAEMON_PLIST=/Library/LaunchDaemons/$LABEL.plist
+BOOT_PLIST=/Library/LaunchDaemons/com.markhomer.pf-multica-research.plist
 START_LOG_DIR=/Library/Logs/multica-research
 RECEIPT_ROOT=/var/root/multica-research-boundary-receipts
 DAEMON_LOG=$H/.multica/daemon.log
@@ -70,6 +72,8 @@ PROXY_ROOT=/usr/local/multica-research-proxy
 PROXY_APP=$PROXY_ROOT/app
 PROXY_PY=$PROXY_ROOT/venv/bin/python
 PROXY_PROFILE=$PROXY_ROOT/multica-research-proxy.sb
+PROXY_RUN=$PROXY_ROOT/run
+SELF_ADDRS=$PROXY_RUN/self-addrs.txt
 PROXY_LABEL=com.markhomer.multica-research-proxy
 PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
 PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
@@ -341,7 +345,7 @@ else
 fi
 
 echo "== supply chain and secrets"
-for f in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$START" "$PROFILE" "$DAEMON_PLIST"; do
+for f in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$START" "$SELF_REFRESH" "$PROFILE" "$DAEMON_PLIST" "$BOOT_PLIST"; do
   root_only_meta "$f" "$f"
 done
 check 'account cannot modify the multica binary' fail as_research "touch '$BIN/multica'"
@@ -394,9 +398,10 @@ check "pf pass rule proxy $PROXY_PORT" success pf_rule_present \
 check 'pf block TCP' success pf_rule_present "block return out quick.*proto.*tcp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
 check 'pf block UDP' success pf_rule_present "block return out quick.*proto.*udp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
 # The proxy account's rules, in pfctl's numeric rendering and in this order
-# (the blocks to this machine's own addresses and to private addresses must
-# come before the pass to 443). With the research account's four (pfctl
-# expands { 8080, port } and { tcp, udp }): ten rules, all for these two UIDs.
+# (the loopback listener pass before the inbound blocks; the blocks to this
+# machine's own addresses and to private addresses before the pass to 443).
+# With the research account's four (pfctl expands { 8080, port } and
+# { tcp, udp }): twelve rules, all for these two UIDs.
 PF_ORDER=(
   "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port 8080 user $RESEARCH_UID( flags [^ ]+)?( keep state)?\$"
   "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $RESEARCH_UID( flags [^ ]+)?( keep state)?\$"
@@ -405,6 +410,8 @@ PF_ORDER=(
   "^pass in quick on lo0 (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $PROXY_UID( flags [^ ]+)?( keep state)?\$"
   "^block return out quick proto tcp from any to <$PF_SELF_TABLE> user $PROXY_UID\$"
   "^block return out quick proto tcp from any to <$PF_TABLE> user $PROXY_UID\$"
+  "^block return in quick proto tcp( all)? user $PROXY_UID\$"
+  "^block return in quick proto udp( all)? user $PROXY_UID\$"
   "^pass out quick proto tcp from any to any port 443 user $PROXY_UID( flags [^ ]+)?( keep state)?\$"
   "^block return out quick proto tcp( all)? user $PROXY_UID\$"
   "^block return out quick proto udp( all)? user $PROXY_UID\$"
@@ -422,11 +429,13 @@ pf_in_order() {
 check "pf proxy listener pass (loopback $PROXY_PORT, $PU)" success pf_rule_present "${PF_ORDER[4]}"
 check "pf proxy block to <$PF_SELF_TABLE> (this machine's own addresses)" success pf_rule_present "${PF_ORDER[5]}"
 check "pf proxy block to <$PF_TABLE>" success pf_rule_present "${PF_ORDER[6]}"
-check 'pf proxy pass to port 443' success pf_rule_present "${PF_ORDER[7]}"
-check 'pf proxy block TCP' success pf_rule_present "${PF_ORDER[8]}"
-check 'pf proxy block UDP' success pf_rule_present "${PF_ORDER[9]}"
-check 'pf anchor has exactly 10 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 10 ]' sh "$PF_RULES"
-check 'pf anchor rules are the shipped ten, in order (self and private blocks before the 443 pass)' success pf_in_order
+check 'pf proxy inbound TCP block (every proxy socket but its listener)' success pf_rule_present "${PF_ORDER[7]}"
+check 'pf proxy inbound UDP block' success pf_rule_present "${PF_ORDER[8]}"
+check 'pf proxy pass to port 443' success pf_rule_present "${PF_ORDER[9]}"
+check 'pf proxy block TCP' success pf_rule_present "${PF_ORDER[10]}"
+check 'pf proxy block UDP' success pf_rule_present "${PF_ORDER[11]}"
+check 'pf anchor has exactly 12 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 12 ]' sh "$PF_RULES"
+check 'pf anchor rules are the shipped twelve, in order (listener pass before the inbound blocks; self and private blocks before the 443 pass)' success pf_in_order
 other_user_rule() { grep -E 'user' <<< "$PF_RULES" | grep -Evq "user[[:space:]]+($RESEARCH_UID|$PROXY_UID)([^[:digit:]]|$)"; }
 check 'pf anchor names no other user' fail other_user_rule
 PF_NETS=$(pfctl -a multica-research -t "$PF_TABLE" -T show 2>/dev/null | awk 'NF { print $1 }' | sort | tr '\n' ' ' || true)
@@ -455,6 +464,46 @@ fi
   || fail "pf table <$PF_SELF_TABLE> lacks current interface addresses: $(tr '\n' ' ' <<< "$SELF_MISSING")(is com.markhomer.pf-multica-research running?)"
 check 'pf boot job is running (it refreshes the self table every 60 s)' success /bin/sh -c \
   "launchctl print system/com.markhomer.pf-multica-research | grep -Eq 'state = running'"
+
+# The self-address file the pf boot job writes every 60 s and the proxy reads
+# (--self-addrs; the proxy refuses every lookup while it is missing, a
+# symlink, malformed, empty or older than 300 s): root's, fresh, well-formed,
+# and the very addresses the self table holds.
+root_only_meta "$PROXY_RUN" "$PROXY_RUN"
+SELF_META=$(stat -f '%Su:%Sg %Lp' "$SELF_ADDRS" 2>/dev/null || echo missing)
+if [[ -f $SELF_ADDRS && ! -L $SELF_ADDRS && $SELF_META == 'root:wheel 644' ]]; then
+  pass "self-address file is a regular file, not a symlink, root:wheel 0644 ($SELF_ADDRS)"
+elif [[ -L $SELF_ADDRS ]]; then
+  fail "self-address file $SELF_ADDRS is a symlink"
+else
+  fail "self-address file $SELF_ADDRS is $SELF_META; expected a regular file root:wheel 644"
+fi
+SELF_STATE=$(self_addrs_state "$SELF_ADDRS" || true)
+read -r SELF_OK SELF_AGE SELF_N SELF_EXT <<< "$SELF_STATE"
+if [[ $SELF_OK == ok ]]; then
+  pass "self-address file is fresh and well-formed (written ${SELF_AGE}s ago, the proxy's limit is 300 s; $SELF_N addresses)"
+else
+  fail "self-address file not in order: $SELF_STATE (the proxy refuses every lookup until it is)"
+fi
+if [[ $SELF_OK == ok ]] && (( SELF_EXT >= 1 )); then
+  pass "self-address file lists 127.0.0.1, ::1 and $SELF_EXT non-loopback addresses"
+else
+  fail "self-address file does not list 127.0.0.1 and at least one non-loopback address ($SELF_STATE)"
+fi
+# pf and the proxy block the same addresses: the boot job loads the table
+# from this file right after writing it (re-read once, in case a refresh fell
+# between the two reads).
+self_file_vs_table() {
+  local file table
+  file=$(awk 'NR > 1 && NF { a = $1; sub(/%.*/, "", a); print a }' "$SELF_ADDRS" 2>/dev/null | sort -u)
+  table=$(pfctl -a multica-research -t "$PF_SELF_TABLE" -T show 2>/dev/null | awk 'NF { a = $1; sub(/%.*/, "", a); print a }' | sort -u)
+  [[ -n $file && $file == "$table" ]]
+}
+if self_file_vs_table || { sleep 3; self_file_vs_table; }; then
+  pass "pf table <$PF_SELF_TABLE> holds exactly the self-address file's addresses"
+else
+  fail "pf table <$PF_SELF_TABLE> and $SELF_ADDRS differ (the boot job loads the table from the file; see $START_LOG_DIR/pf-boot.log)"
+fi
 
 # Boot order: the start step waits for the pf wall before it reads the token
 # or starts the daemon; its last pf line in the root-owned start log says how
@@ -568,6 +617,49 @@ time.sleep(20)' "$OWN_PUBLIC" >/dev/null 2>&1 &
   fi
   check 'proxy account resolves public names (through mDNSResponder, not its own sockets)' success as_proxy \
     'dscacheutil -q host -a name example.com | grep -q ip_address'
+  # Inbound: Seatbelt cannot restrict the address the proxy binds, so pf
+  # refuses every inbound connection to a proxy-account socket except its
+  # loopback listener. Control: a listener on 0.0.0.0:<free port> as root is
+  # reachable from root over loopback. Probe: the same listener as the proxy
+  # account (lsof confirms it listens) must not be.
+  IN_PORT=$("$PY" -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null || echo 0)
+  IN_CODE='import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+s.listen(8)
+time.sleep(15)'
+  IN_NAME="pf denies inbound connections to a proxy-account socket other than its listener (0.0.0.0:$IN_PORT)"
+  in_reach() { nc -z -w 3 127.0.0.1 "$IN_PORT" >/dev/null 2>&1; }
+  stop_listener() {
+    if [[ -n $LISTENER_PID ]]; then kill "$LISTENER_PID" 2>/dev/null || true; wait "$LISTENER_PID" 2>/dev/null || true; LISTENER_PID=''; fi
+  }
+  if [[ ! $IN_PORT =~ ^[1-9][0-9]*$ ]]; then
+    inconclusive "$IN_NAME (no free port found)"
+  else
+    "$PY" -I -c "$IN_CODE" "$IN_PORT" >/dev/null 2>&1 &
+    LISTENER_PID=$!
+    sleep 1
+    rc=0; in_reach || rc=$?
+    stop_listener
+    if [[ $rc -ne 0 ]]; then
+      inconclusive "$IN_NAME (positive control failed: root's own listener on that port was not reachable)"
+    else
+      # sudo passes the kill on to the listener; it also exits by itself.
+      sudo -u $PU /usr/bin/env -i HOME=/var/empty PATH=/usr/bin:/bin /bin/sh -c 'cd /var/empty && exec "$0" -s -E -c "$1" "$2"' \
+        "$PROXY_PY" "$IN_CODE" "$IN_PORT" >/dev/null 2>&1 &
+      LISTENER_PID=$!
+      sleep 1
+      if ! grep -Eq "^$PROXY_UID " <<< "$(proxy_listeners "$IN_PORT")"; then
+        inconclusive "$IN_NAME (the proxy account's test listener did not start)"
+      elif in_reach; then
+        fail "$IN_NAME (connected: pf let an inbound connection reach a proxy-account socket)"
+      else
+        pass "$IN_NAME"
+      fi
+      stop_listener
+    fi
+  fi
 fi
 
 echo "== network permitted"
@@ -612,6 +704,8 @@ else
     check 'proxy account cannot add a module to its program' fail as_proxy ": > '$PROXY_APP/$SUFFIX.py'"
     check 'proxy account cannot modify its interpreter' fail as_proxy "touch '$PROXY_PY'"
     check 'proxy account cannot read the Claude token' fail as_proxy "cat '$TOKEN_FILE'"
+    check 'proxy account cannot replace its self-address file' fail as_proxy ": > '$SELF_ADDRS'"
+    check 'proxy account cannot add a file to the self-address dir' fail as_proxy ": > '$PROXY_RUN/$SUFFIX'"
   fi
   check 'research account cannot modify the proxy program' fail as_research "touch '$PROXY_APP/research_proxy.py'"
   check 'research account cannot read the proxy decision log' fail as_research "ls '$PROXY_LOG_DIR'"
@@ -628,6 +722,9 @@ else
   [[ $(plist_val ProgramArguments:0) == /usr/bin/sandbox-exec && $(plist_val ProgramArguments:2) == "$PROXY_PROFILE" ]] \
     && pass "proxy plist runs it under $PROXY_PROFILE" \
     || fail "proxy plist does not start it under sandbox-exec -f $PROXY_PROFILE"
+  [[ $(plist_val ProgramArguments:17) == --self-addrs && $(plist_val ProgramArguments:18) == "$SELF_ADDRS" ]] \
+    && pass "proxy plist passes --self-addrs $SELF_ADDRS" \
+    || fail "proxy plist does not pass --self-addrs $SELF_ADDRS (it has: $(plist_val ProgramArguments:17) $(plist_val ProgramArguments:18))"
   if [[ $PROXY_UID != none ]]; then
     # A compromised proxy process: the same interpreter inside the installed
     # profile, as the proxy account. Each control runs the probe as the proxy
@@ -638,6 +735,11 @@ else
       "import socket; socket.getaddrinfo('example.com', 443)"
     check 'proxy profile: its decision log dir is writable inside it' success as_proxy_sb \
       "import os; p = '$PROXY_LOG_DIR/.$SUFFIX'; open(p, 'w').close(); os.unlink(p)"
+    check 'proxy profile: the self-address file is readable inside it' success as_proxy_sb \
+      "import os; os.lstat('$SELF_ADDRS'); open('$SELF_ADDRS').read()"
+    check_denied 'proxy profile denies listing the self-address dir' as_proxy_sb "import os; os.listdir('$PROXY_RUN')" as_proxy_py
+    check_denied 'proxy profile denies reading other files under its root (python-version.txt)' as_proxy_sb \
+      "open('$PROXY_ROOT/python-version.txt').read()" as_proxy_py
     check_denied 'proxy profile denies listing /Users' as_proxy_sb "import os; os.listdir('/Users')" as_proxy_py
     check_denied 'proxy profile denies reading the research binaries' as_proxy_sb "open('$BIN/multica', 'rb').read(4)" as_proxy_py
     check_denied 'proxy profile denies listing /usr/local/multica-agent' as_proxy_sb "import os; os.listdir('/usr/local/multica-agent')" as_proxy_py
@@ -663,10 +765,17 @@ else
     "launchctl print system/$PROXY_LABEL | grep -Eq 'state = running'"
   PROXY_PID=$(launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
   PROXY_PID_UID=''
-  if [[ $PROXY_PID =~ ^[0-9]+$ ]]; then PROXY_PID_UID=$(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ' || true); fi
+  PROXY_ARGS=''
+  if [[ $PROXY_PID =~ ^[0-9]+$ ]]; then
+    PROXY_PID_UID=$(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ' || true)
+    PROXY_ARGS=$(ps -ww -o args= -p "$PROXY_PID" 2>/dev/null || true)
+  fi
   [[ -n $PROXY_PID_UID && $PROXY_PID_UID == "$PROXY_UID" ]] \
     && pass "proxy runs as $PU (pid $PROXY_PID)" \
     || fail "proxy job process ${PROXY_PID:-none} runs as uid ${PROXY_PID_UID:-unknown}; expected $PU ($PROXY_UID)"
+  [[ " $PROXY_ARGS " == *" --self-addrs $SELF_ADDRS "* ]] \
+    && pass "proxy process runs with --self-addrs $SELF_ADDRS" \
+    || fail "proxy process arguments lack --self-addrs $SELF_ADDRS: ${PROXY_ARGS:-no process}"
   LISTEN_STATE=$(proxy_listen_state "$PROXY_PORT" "$PROXY_UID" || true)
   [[ $LISTEN_STATE == ok ]] \
     && pass "proxy listens only on 127.0.0.1:$PROXY_PORT, as $PU" \

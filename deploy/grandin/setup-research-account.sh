@@ -20,7 +20,9 @@
 # research-boundary/enter-claude-token.sh. The LaunchDaemons and the proxy's
 # Seatbelt profile (research-boundary/multica-research-proxy.sb, which reads
 # only the python@3.14 Cellar directory checked below) are installed by
-# research-boundary/install.sh, not here.
+# research-boundary/install.sh, not here. This script makes the root-owned
+# self-address directory (/usr/local/multica-research-proxy/run) the pf boot
+# job writes the proxy's --self-addrs file into; install.sh makes it too.
 #
 # Idempotent: re-running repairs both accounts, ownership, binaries, CLI
 # config, the proxy program (replaced as a whole from the stage dir) and the
@@ -41,6 +43,7 @@ PG=multica-research-proxy
 PROXY_ROOT=/usr/local/multica-research-proxy
 APP=$PROXY_ROOT/app
 VENV=$PROXY_ROOT/venv
+PROXY_RUN=$PROXY_ROOT/run
 PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
 PYBASE=/opt/homebrew/bin/python3.14
 PROXY_FILES=(research_proxy.py open_web.py egress_vendor/__init__.py egress_vendor/tunnel_core.py)
@@ -64,6 +67,8 @@ PY_VERSION=$("$PYBASE" -I -c 'import sys; assert sys.version_info[:2] == (3, 14)
 for p in sys.argv[1:]:
     compile(open(p, encoding="utf-8").read(), p, "exec")' "${PROXY_FILES[@]/#/$STAGE/proxy/}" \
   || { echo "refusing: a staged proxy file does not compile with Python $PY_VERSION"; exit 1; }
+[[ ! -L $PROXY_RUN && ( ! -e $PROXY_RUN || -d $PROXY_RUN ) ]] \
+  || { echo "refusing: $PROXY_RUN is a symlink or not a directory"; exit 1; }
 
 echo "== 1. group + hidden standard user with its OWN primary group (not staff, not admin)"
 if ! dscl . -read /Groups/$G >/dev/null 2>&1; then
@@ -175,6 +180,11 @@ install -d -o $PU -g $PG -m 750 $PROXY_LOG_DIR
 chown $PU:$PG $PROXY_LOG_DIR
 chmod 750 $PROXY_LOG_DIR
 
+echo "== 2e. self-address dir: root:wheel 0755 (the pf boot job writes the proxy's --self-addrs file here)"
+install -d -o root -g wheel -m 755 $PROXY_RUN
+chown root:wheel $PROXY_RUN
+chmod 755 $PROXY_RUN
+
 echo "== 3. root-owned secret dir for the Claude token (filled by enter-claude-token.sh)"
 install -d -o root -g $G -m 750 $ETC
 
@@ -224,6 +234,7 @@ probe "write the token directory"     "touch $ETC/probe"
 probe "write the proxy program"       "touch $APP/research_proxy.py"
 probe "write the proxy interpreter"   "touch $VENV/bin/python"
 probe "list the proxy decision log"   "ls $PROXY_LOG_DIR"
+probe "write the self-address dir"    ": > $PROXY_RUN/probe"
 probe_proxy "list /Users/mark"            "ls /Users/mark"
 probe_proxy "list the research home"      "ls $H"
 probe_proxy "list the Claude token dir"   "ls $ETC"
@@ -231,6 +242,7 @@ probe_proxy "write the proxy program"     "touch $APP/research_proxy.py"
 probe_proxy "add a file to the proxy program" ": > $APP/probe.py"
 probe_proxy "write the proxy interpreter" "touch $VENV/bin/python"
 probe_proxy "write the research binaries" "touch $BIN/multica"
+probe_proxy "write the self-address dir"  ": > $PROXY_RUN/probe"
 probe_proxy "write /var/empty"            ": > /var/empty/probe"
 if run_as_proxy /bin/sh -c ": > '$PROXY_LOG_DIR/.probe' && rm -f '$PROXY_LOG_DIR/.probe'" >/dev/null 2>&1; then
   echo "OK    proxy account can write its decision log dir"
@@ -285,6 +297,6 @@ BASE_OWNER=$(stat -f %Su "$BASE")
 if [[ $BASE_OWNER != root ]]; then
   echo "NOTE  the proxy's standard library comes from $BASE, owned by $BASE_OWNER (README \"Known limits\")"
 fi
-stat -f 'OK    %N %Su:%Sg %Sp' $BIN/multica $BIN/claude $ETC $PROXY_ROOT $APP "${PROXY_FILES[@]/#/$APP/}" $VENV/bin/python $PROXY_LOG_DIR
+stat -f 'OK    %N %Su:%Sg %Sp' $BIN/multica $BIN/claude $ETC $PROXY_ROOT $APP "${PROXY_FILES[@]/#/$APP/}" $VENV/bin/python $PROXY_LOG_DIR $PROXY_RUN
 [[ $FAILS -eq 0 ]] || { echo "$FAILS setup proofs failed"; exit 1; }
 echo "done. next: sudo bash research-boundary/enter-claude-token.sh"

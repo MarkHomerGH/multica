@@ -187,13 +187,14 @@ log "leftover $U processes before start: $FOUND found, $LEFT remaining after SIG
 # the research account's pass to 8080 and to the proxy port and its TCP and
 # UDP blocks, then the proxy account's loopback listener pass, its block to
 # this machine's own addresses (the self table), its block to the private
-# table, its pass to port 443 and its TCP and UDP blocks; the private table
-# holding exactly PF_PRIVATE_NETS; and the self table (filled from pf's `self`,
-# refreshed by the pf boot job) holding at least PF_SELF_REQUIRED, which every
-# `self` expansion contains. KeepAlive is false, so a
+# table, its inbound TCP and UDP blocks (every socket but the listener), its
+# pass to port 443 and its outbound TCP and UDP blocks; the private table
+# holding exactly PF_PRIVATE_NETS; and the self table (filled from pf's `self`
+# at load, then refreshed by the pf boot job) holding at least
+# PF_SELF_REQUIRED, which every refresh contains. KeepAlive is false, so a
 # timeout leaves the daemon down until a restart; the bridge's runner-offline
 # Desk card reports it.
-PF_SLOTS='research-8080 research-proxy research-block-tcp research-block-udp proxy-listener proxy-self-block proxy-private-block proxy-443 proxy-block-tcp proxy-block-udp'
+PF_SLOTS='research-8080 research-proxy research-block-tcp research-block-udp proxy-listener proxy-self-block proxy-private-block proxy-block-in-tcp proxy-block-in-udp proxy-443 proxy-block-tcp proxy-block-udp'
 PF_TABLE=research_proxy_private
 PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10 64:ff9b::/96 64:ff9b:1::/48 ::/96 ::ffff:0.0.0.0/96 2002::/16 2001::/32'
 PF_SELF_TABLE=research_proxy_self
@@ -213,6 +214,8 @@ pf_anchor_slots() {
     elif [[ $line =~ ^block\ return\ out\ quick\ proto\ (tcp|udp)(\ all)?\ user\ ([0-9]+)$ ]]; then
       if [[ ${BASH_REMATCH[3]} == "$uid" ]]; then slot=research-block-${BASH_REMATCH[1]}; fi
       if [[ ${BASH_REMATCH[3]} == "$puid" ]]; then slot=proxy-block-${BASH_REMATCH[1]}; fi
+    elif [[ $line =~ ^block\ return\ in\ quick\ proto\ (tcp|udp)(\ all)?\ user\ ([0-9]+)$ ]]; then
+      if [[ ${BASH_REMATCH[3]} == "$puid" ]]; then slot=proxy-block-in-${BASH_REMATCH[1]}; fi
     elif [[ $line =~ ^pass\ in\ quick\ on\ lo0\ (inet\ )?proto\ tcp\ from\ any\ to\ 127\.0\.0\.1\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
       if [[ ${BASH_REMATCH[3]} == "$puid" && ${BASH_REMATCH[2]} == "$PROXY_PORT" ]]; then slot=proxy-listener; fi
     elif [[ $line =~ ^block\ return\ out\ quick\ proto\ tcp\ from\ any\ to\ \<([a-z_]+)\>\ user\ ([0-9]+)$ ]]; then

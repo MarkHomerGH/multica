@@ -12,9 +12,10 @@
 # so a failed attempt never stops a job it did not start; (2) open a receipt
 # and an error trap; every change is recorded in the receipt BEFORE it is
 # made; (3) pf, with a guarded reload (pf-guard.sh); (4) files and jobs: the
-# pf boot job, then the proxy (verified listening on 127.0.0.1 only, as its
-# own account), then the research daemon; (5) verify all three jobs, the
-# proxy listener and the effective anchor rules and table; (6) write
+# pf boot job (verified writing a fresh self-address file), then the proxy
+# (verified listening on 127.0.0.1 only, as its own account), then the
+# research daemon; (5) verify all three jobs, the proxy listener, the
+# self-address file and the effective anchor rules and tables; (6) write
 # install-complete and only then drop the trap. Any failure before (6) runs
 # rollback.sh on this attempt's receipt, which undoes exactly what the
 # receipt recorded.
@@ -51,6 +52,7 @@ LABEL=com.markhomer.multica-research-daemon
 DAEMON_PLIST=/Library/LaunchDaemons/$LABEL.plist
 BOOT_LABEL=com.markhomer.pf-multica-research
 BOOT_PLIST=/Library/LaunchDaemons/$BOOT_LABEL.plist
+SELF_REFRESH=$BIN/pf-self-refresh.sh
 PROFILE=$ROOT/multica-research.sb
 START=$BIN/start-research-daemon.sh
 TOKEN_FILE=$ROOT/etc/claude-token
@@ -62,6 +64,11 @@ PROXY_ROOT=/usr/local/multica-research-proxy
 PROXY_APP=$PROXY_ROOT/app
 PROXY_PY=$PROXY_ROOT/venv/bin/python
 PROXY_PROFILE=$PROXY_ROOT/multica-research-proxy.sb
+# The self-address file: written by the pf boot job (pf-self-refresh.sh), read
+# by the proxy (--self-addrs).
+PROXY_RUN=$PROXY_ROOT/run
+SELF_ADDRS=$PROXY_RUN/self-addrs.txt
+SELF_ADDRS_WAIT=30
 PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
 PROXY_LABEL=com.markhomer.multica-research-proxy
 PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
@@ -69,11 +76,12 @@ PROXY_OUT_LOG=$LOG_DIR/proxy.out.log
 PROXY_LISTEN_WAIT=20
 PF_TABLE=research_proxy_private
 PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10 64:ff9b::/96 64:ff9b:1::/48 ::/96 ::ffff:0.0.0.0/96 2002::/16 2001::/32'
-# This machine's own addresses (pf's `self`, expanded when the anchor loads
-# and refreshed every 60 s by the pf boot job); always holds the loopback pair.
+# This machine's own addresses (pf's `self`, expanded when the anchor loads,
+# then reloaded every 60 s by the pf boot job from the self-address file);
+# always holds the loopback pair.
 PF_SELF_TABLE=research_proxy_self
 PF_SELF_REQUIRED='127.0.0.1 ::1'
-SOURCES=(pf.anchor multica-research.sb multica-research-proxy.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist" pf-guard.sh proxy-listen.sh rollback.sh)
+SOURCES=(pf.anchor multica-research.sb multica-research-proxy.sb start-research-daemon.sh pf-self-refresh.sh "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist" pf-guard.sh proxy-listen.sh rollback.sh)
 
 say() { printf '+ %s\n' "$*"; }
 run() { say "$*"; if [[ $DRY -eq 0 ]]; then "$@"; fi; }
@@ -121,8 +129,10 @@ render() {
 # The anchor's exact rule set, in pfctl's numeric rendering, in order: the
 # research account's two passes and two blocks, then the proxy account's
 # loopback listener pass, its block to this machine's own addresses, its block
-# to the private table, its pass to 443 and its two blocks. (The start step's readiness gate and proof-test.sh check
-# the same set; selftest.sh runs them against the same fixtures.)
+# to the private table, its two inbound blocks (every socket but the
+# listener), its pass to 443 and its two outbound blocks. (The start step's
+# readiness gate and proof-test.sh check the same set; selftest.sh runs them
+# against the same fixtures.)
 pf_expected_patterns() {
   local r=$RESEARCH_UID p=$PROXY_UID st='( flags [^ ]+)?( keep state)?'
   printf '%s\n' \
@@ -133,6 +143,8 @@ pf_expected_patterns() {
     "^pass in quick on lo0 (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $p$st\$" \
     "^block return out quick proto tcp from any to <$PF_SELF_TABLE> user $p\$" \
     "^block return out quick proto tcp from any to <$PF_TABLE> user $p\$" \
+    "^block return in quick proto tcp( all)? user $p\$" \
+    "^block return in quick proto udp( all)? user $p\$" \
     "^pass out quick proto tcp from any to any port 443 user $p$st\$" \
     "^block return out quick proto tcp( all)? user $p\$" \
     "^block return out quick proto udp( all)? user $p\$"
@@ -165,8 +177,8 @@ verify_pf_table() {
   [[ -n $got && $got == "$want" ]] || { echo "table <$PF_TABLE> is not exactly: $PF_PRIVATE_NETS" >&2; return 1; }
 }
 # verify_pf_self_table FILE: `pfctl -t research_proxy_self -T show`; this
-# machine's addresses vary, but `self` always expands to the loopback pair,
-# so their presence proves the table exists and was filled from `self`.
+# machine's addresses vary, but `self` and every refresh always hold the
+# loopback pair, so their presence proves the table exists and was filled.
 verify_pf_self_table() {
   local want
   for want in $PF_SELF_REQUIRED; do
@@ -200,6 +212,7 @@ preflight() {
   bash -n "$HERE/rollback.sh" || preflight_fail 'rollback.sh does not parse'
   bash -n "$HERE/pf-guard.sh" || preflight_fail 'pf-guard.sh does not parse'
   bash -n "$HERE/proxy-listen.sh" || preflight_fail 'proxy-listen.sh does not parse'
+  bash -n "$HERE/pf-self-refresh.sh" || preflight_fail 'pf-self-refresh.sh does not parse'
   # shellcheck source=proxy-listen.sh
   source "$HERE/proxy-listen.sh"
   # shellcheck source=pf-guard.sh
@@ -236,6 +249,10 @@ preflight() {
   [[ -x $PROXY_PY ]] || preflight_fail "$PROXY_PY is not executable"
   [[ -d $PROXY_LOG_DIR && ! -L $PROXY_LOG_DIR && $(stat -f '%Su:%Sg %Lp' "$PROXY_LOG_DIR") == "$PU:$PU 750" ]] \
     || preflight_fail "$PROXY_LOG_DIR must be a directory $PU:$PU 0750"
+  # The self-address directory is (re)made root:wheel 0755 below; it must not
+  # be a symlink or a file now.
+  [[ ! -L $PROXY_RUN && ( ! -e $PROXY_RUN || -d $PROXY_RUN ) ]] \
+    || preflight_fail "$PROXY_RUN is a symlink or not a directory"
 
   # launchd and pf prerequisites.
   [[ -x /bin/launchctl && -x /sbin/pfctl ]] || preflight_fail 'launchctl or pfctl missing'
@@ -431,6 +448,9 @@ install_file "$WORK/multica-research.sb" "$PROFILE" 0644
 install_file "$WORK/multica-research-proxy.sb" "$PROXY_PROFILE" 0644
 run install -d -o $U -g $U -m 0700 $H/multica_workspaces $H/.multica $H/.claude $H/.cache $H/.t
 run install -d -o root -g wheel -m 0755 "$LOG_DIR"
+# The self-address directory: only root (the pf boot job) writes in it; the
+# proxy reads the one file (its profile allows nothing else here).
+run install -d -o root -g wheel -m 0755 "$PROXY_RUN"
 # launchd's stdout/stderr for the proxy job: a proxy-owned file inside the
 # root-owned log dir, so whichever identity launchd opens it as can append,
 # and the proxy account can never swap it for a symlink.
@@ -442,22 +462,34 @@ if [[ $DRY -eq 0 ]]; then
   chmod 0640 "$PROXY_OUT_LOG"
 fi
 
-# Start step, daemon plist, the pf boot job (enables pf and loads only this
-# anchor at boot; see README "pf at boot") and the proxy plist.
+# Start step, daemon plist, the pf boot job and its refresh loop (enables pf,
+# loads only this anchor, then keeps the self-address file and table current;
+# see README "pf at boot") and the proxy plist.
 if [[ $DRY -eq 0 ]]; then
   printf '%s\n' "$RESEARCH_TMP" > "$RECEIPT/research-temp-dir.txt"
   cp "$WORK/start-research-daemon.sh" "$RECEIPT/start-research-daemon.sh"
   cp "$WORK/$PROXY_LABEL.plist" "$RECEIPT/$PROXY_LABEL.plist.rendered"
 fi
 install_file "$WORK/start-research-daemon.sh" "$START" 0755
+install_file "$HERE/pf-self-refresh.sh" "$SELF_REFRESH" 0755
 install_file "$HERE/$LABEL.plist" "$DAEMON_PLIST" 0644
 install_file "$HERE/$BOOT_LABEL.plist" "$BOOT_PLIST" 0644
 install_file "$WORK/$PROXY_LABEL.plist" "$PROXY_PLIST" 0644
 
 require_not_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL is loaded"
 mark boot-job-bootstrapped
+# The self-address file must be written by this boot job, so anything written
+# before this second (a file left by an earlier install) does not count.
+BOOT_STARTED=$(date +%s)
 run launchctl bootstrap system "$BOOT_PLIST"
 confirm_service_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL not loaded"
+say "wait up to ${SELF_ADDRS_WAIT}s: $SELF_ADDRS written by the pf boot job since it started, root:wheel 0644, not a symlink, lists 127.0.0.1 and ::1"
+if [[ $DRY -eq 0 ]]; then
+  SELF_STATE=$(self_addrs_wait "$SELF_ADDRS" "$BOOT_STARTED" "$SELF_ADDRS_WAIT") \
+    || fail_install "the pf boot job did not write a fresh $SELF_ADDRS ($SELF_STATE); see $LOG_DIR/pf-boot.log"
+  cp -p "$SELF_ADDRS" "$RECEIPT/self-addrs.txt"
+  echo "self-address file: $SELF_STATE (ok, age seconds, addresses, non-loopback)"
+fi
 
 # The proxy, before the research daemon: it must listen on 127.0.0.1 only,
 # as its own account, before the agent can use it.
@@ -500,6 +532,11 @@ if [[ $DRY -eq 0 ]]; then
   PROXY_PID=$(launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
   [[ $PROXY_PID =~ ^[0-9]+$ && $(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') == "$PROXY_UID" ]] \
     || fail_install "the proxy job's process does not run as $PU"
+fi
+say "verify the self-address file is still fresh ($SELF_ADDRS)"
+if [[ $DRY -eq 0 ]]; then
+  SELF_STATE=$(self_addrs_state "$SELF_ADDRS" "$BOOT_STARTED") \
+    || fail_install "self-address file not in order: $SELF_STATE"
 fi
 say 'verify effective pf: enabled, main ruleset references the anchor, anchor rules, private table and self table verify'
 if [[ $DRY -eq 0 ]]; then
