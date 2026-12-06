@@ -22,17 +22,18 @@ hidden account, `multica-research-proxy`, and is installed here too (see
 | `../setup-research-account.sh` | One-time account setup. The agent account: hidden user and group `multica-research` (not staff, not admin, not in the ssh access group), home `0700`, root-owned `multica` and `claude` binaries in `/usr/local/multica-research/bin/`, the root-owned token directory, Claude settings with auto-update off, and the daemon's board login (the `research-runner` token, read from stdin). The proxy account: hidden user `multica-research-proxy` with its own primary group, home `/var/empty`, shell `/usr/bin/false`, no password, no ssh; the proxy program root-owned `0644` in `/usr/local/multica-research-proxy/app/`; a root-owned venv (`--copies`) from Homebrew `python3.14`, its version recorded in `python-version.txt`; and the decision log dir `/Library/Logs/multica-research-proxy` (`multica-research-proxy`, `0750`). |
 | `enter-claude-token.sh` | Hidden prompt for the Claude token; writes `/usr/local/multica-research/etc/claude-token` atomically, `root:multica-research 0440`, directory `0750`. Prints only `stored` and the mode and owner. |
 | `start-research-daemon.sh` | What the research daemon's LaunchDaemon runs, as root: reads the minutes per job, records the minutes in force, stops every process `multica-research` still owns (never the proxy account's), waits up to 60 s for the pf wall (see "pf at boot"), reads the token into the environment, drops to `multica-research`, applies the profile and execs the daemon. Installed root-owned with the proxy port and temp dir filled in. |
+| `multica-research-proxy.sb` | Default-deny Seatbelt profile the proxy runs under (see "Research wall proxy"): reads only its venv, its program, the `python@3.14` Cellar directory and system libraries; writes only its decision log dir; listens only on `localhost:<proxy port>`; connects only to TCP 443 and mDNSResponder's socket; no fork, no other executable, no Mach service; explicit denies on `/Users`, the Keychains, `/usr/local/multica-research` and `/usr/local/multica-agent`. |
 | `multica-research.sb` | Default-deny Seatbelt profile: system reads, named writable dirs, outbound only to 8080 and the proxy port, explicit denies on other homes, `/Users/mark`, Keychains (including `/System/Library/Keychains`, the final rule) and the token directory. |
-| `pf.anchor` | One table and six rules (pfctl expands them to nine). For `multica-research`: pass TCP to 127.0.0.1 ports 8080 and the proxy port, block all other TCP and UDP. For `multica-research-proxy`: pass inbound loopback connections to its listener, block TCP to the private table, pass TCP to port 443, block all other TCP and UDP. |
+| `pf.anchor` | Two tables and seven rules (pfctl expands them to ten). For `multica-research`: pass TCP to 127.0.0.1 ports 8080 and the proxy port, block all other TCP and UDP. For `multica-research-proxy`: pass inbound loopback connections to its listener, block TCP to this machine's own addresses (the `self` table), block TCP to the private table (private, loopback, link-local, tailnet and IPv4-embedding IPv6 ranges), pass TCP to port 443, block all other TCP and UDP. |
 | `com.markhomer.multica-research-daemon.plist` | Runs the start step at load; `KeepAlive` false. |
 | `com.markhomer.multica-research-proxy.plist` | Runs the proxy as `multica-research-proxy` on `127.0.0.1:<proxy port>`; `KeepAlive` and `RunAtLoad` true (see "Research wall proxy"). |
-| `com.markhomer.pf-multica-research.plist` | pf boot job: enables pf and then loads only this anchor's file; the job fails if either step fails (see "pf at boot"). |
-| `pf-guard.sh` | Sourced by install and rollback: snapshot of the complete effective pf ruleset, guarded reload, comparison, restore on drift (see "pf reloads"). |
+| `com.markhomer.pf-multica-research.plist` | pf boot job: enables pf and then loads only this anchor's file; the job fails if either step fails. It then stays running and refills the anchor's `self` table every 60 s (see "pf at boot"). |
+| `pf-guard.sh` | Sourced by install and rollback: the preflight that the live main ruleset is exactly what `/etc/pf.conf` loads, a snapshot of the complete effective pf ruleset with every anchor's live rules saved as a loadable file, guarded reload, comparison, and on drift a restore of `pf.conf` and of every changed anchor, verified and reported (see "pf reloads"). |
 | `proxy-listen.sh` | Sourced by install and the proof: reads the proxy port's listeners with `lsof` and accepts only `127.0.0.1:<port>` owned by the proxy account. |
-| `install.sh` | Preflight (every source file, both accounts, their paths, the proxy program and venv root-owned, the token file, launchd and pf prerequisites, that no research job is loaded and nothing listens on the proxy port) before any change; then receipts, renders placeholders, installs the anchor and its own `pf.conf` stanza with a guarded reload, verifies the nine rules and the private table (and that the `multica-agent` anchor is unchanged), installs the profile, start step and the three plists, bootstraps the pf boot job, then the proxy (and waits until it listens on loopback only, as its account), then the daemon, and verifies all three jobs and the effective pf before writing `install-complete`. Until then an error trap undoes this attempt with `rollback.sh`. `--dry-run` runs the preflight and parse-checks pf. |
+| `install.sh` | Preflight (every source file, both accounts, their paths, the proxy program and venv root-owned, the token file, launchd and pf prerequisites, that the live main pf ruleset is exactly what `/etc/pf.conf` loads, that the proxy program starts under its rendered profile, that no research job is loaded and nothing listens on the proxy port) before any change; then receipts, renders placeholders, installs the anchor and its own `pf.conf` stanza with a guarded reload, verifies the ten rules, the private table and the self table (and that the `multica-agent` anchor is unchanged), installs both profiles, start step and the three plists, bootstraps the pf boot job, then the proxy (and waits until it listens on loopback only, as its account), then the daemon, and verifies all three jobs and the effective pf before writing `install-complete`. Until then an error trap undoes this attempt with `rollback.sh`. `--dry-run` runs the preflight and parse-checks pf. |
 | `rollback.sh` | Complete receipt: stops the research daemon and the proxy and removes only this boundary's files and its pf stanza; an anchor file that existed before that install is put back. Incomplete receipt (no `install-complete`): undoes exactly what that install attempt recorded. |
 | `proof-test.sh` | PASS / FAIL / INCONCLUSIVE for every boundary item in spec section 13, including exactly one research daemon under its launchd job, exactly one research-room runtime, the proxy account under pf, the proxy's refusals, and (with `--task-token-check`) the task-token main-room denial. |
-| `selftest.sh` | Offline checks, no root: syntax, plist lint, the profile under `sandbox-exec`, rule shapes, a non-root `pfctl -nvf` parse of the anchor fed to the install verifier, the start-step gate and the proof's order check, the DNS claim, token hygiene, placeholders, the listener check against a fake `lsof`, and the start step's limits reader and in-force writer against fixtures. |
+| `selftest.sh` | Offline checks, no root: syntax, plist lint, the research profile under `sandbox-exec`, the proxy profile with a venv built as setup builds it (the real program when `RESEARCH_PROXY_SRC` names homer-workspace `src/work_market`, else a stand-in), the pf restore and main-ruleset preflight against a fake `pfctl`, rule shapes, a non-root `pfctl -nvf` parse of the anchor fed to the install verifier, the start-step gate and the proof's order check, the DNS claim, token hygiene, placeholders, the listener check against a fake `lsof`, and the start step's limits reader and in-force writer against fixtures. |
 
 ## How the start step drops privileges, and why it is safe
 
@@ -74,10 +75,11 @@ process remains.
    is never touched by this sweep.
 6. **pf wall first.** Still before the token is read, the root phase polls
    `pfctl` (every 2 s, 60 s at most) until pf is enabled, the main ruleset
-   holds `anchor "multica-research"`, that anchor holds exactly the nine
-   rules pfctl expands the shipped six into, in order (the research account's
-   four for its uid, then the proxy account's five for its uid), and its
-   private table holds exactly the shipped networks. Otherwise it logs one
+   holds `anchor "multica-research"`, that anchor holds exactly the ten
+   rules pfctl expands the shipped seven into, in order (the research
+   account's four for its uid, then the proxy account's six for its uid), its
+   private table holds exactly the shipped networks, and its self table holds
+   at least `127.0.0.1` and `::1` (every `self` expansion has them). Otherwise it logs one
    line, `refusing to start: pf wall not ready after 60s (...)`, and exits
    without starting the daemon (see "pf at boot").
 7. **Irreversible drop.** A short `python3 -I` helper (isolated mode: no user
@@ -170,7 +172,7 @@ Homebrew's `python3.14` is installed (`/opt/homebrew/bin/python3.14`).
 5. `mark`: `bash $R/research-boundary/install.sh --dry-run --proxy-port <PORT>`.
    Success: `pf self-test: PASS`, `preflight: PASS` and a list of `+` lines; nothing changes.
 6. `homer-admin`: `sudo bash $R/research-boundary/install.sh --proxy-port <PORT>`.
-   Success: `preflight: PASS`, the nine rendered pf rules naming the two
+   Success: `preflight: PASS`, the ten rendered pf rules naming the two
    accounts' UIDs and the private table, the proxy listening on
    `127.0.0.1:<PORT>`, then `receipt: ...`. If any research job (the pf boot
    job, the proxy or the daemon) is already loaded the preflight stops with
@@ -223,11 +225,40 @@ homer-workspace (`research_proxy.py` with `open_web.py` and the vendored
   source and its base prefix. The job runs `venv/bin/python -s -E` (no user
   site, no `PYTHON*` variables). Not `-I`, because the program imports its
   sibling modules from its own directory, which `-I` would drop.
+- **Its own Seatbelt profile** (`multica-research-proxy.sb`, installed
+  root-owned at `/usr/local/multica-research-proxy/multica-research-proxy.sb`
+  by `install.sh`). The job runs `/usr/bin/sandbox-exec -f <profile> -D
+  VENV=... -D APP=... -D LOG_DIR=... venv/bin/python -s -E research_proxy.py
+  ...`, so a compromised proxy process is held to: reading its venv, its
+  program, `/opt/homebrew/Cellar/python@3.14` (the venv's interpreter links
+  `Cellar/python@3.14/<version>/.../Python` by absolute path and loads the
+  standard library from there; the whole `python@3.14` directory so a patch
+  upgrade needs no new profile) and system libraries (`/usr/lib`,
+  `/System/Library` without its Keychains, the cryptexes); looking up, not
+  listing, `/usr/local`, `/Library`, `/opt/homebrew` and its `opt` and
+  `Cellar` directories; writing only `/Library/Logs/multica-research-proxy`;
+  executing only `venv/bin/python` and the framework's `Python.app`
+  interpreter it hands over to (the venv's copy is the framework launcher
+  stub); no fork; binding and accepting only on `localhost:<PORT>`;
+  connecting only to TCP 443 and to `/private/var/run/mDNSResponder` (the one
+  Unix-domain socket `getaddrinfo` uses; every other Unix socket and every
+  Mach service is denied). It denies `/Users`, `/Library/Keychains`,
+  `/System/Library/Keychains`, `/usr/local/multica-research` (the agent's
+  binaries and the Claude token) and `/usr/local/multica-agent` explicitly.
+  Other Homebrew packages stay closed, so the standard library's optional
+  `ssl`, `lzma` and `zstd` modules fail to import; the proxy does not use
+  them. `install.sh`'s preflight starts the installed program under the
+  rendered profile (`--help`, which imports every module) before any change;
+  `proof-test.sh` runs the same interpreter inside the installed profile as
+  the proxy account (a compromised-process probe) and checks each denial
+  against a control run without the profile; `selftest.sh` builds a venv
+  the same way and runs the program under the profile as the current user.
 - **pf, from the proxy account's side**, in the same `multica-research`
   anchor:
 
   ```
   pass in quick on lo0 proto tcp from any to 127.0.0.1 port <PORT> user multica-research-proxy
+  block return out quick proto tcp from any to <research_proxy_self> user multica-research-proxy
   block return out quick proto tcp from any to <research_proxy_private> user multica-research-proxy
   pass out quick proto tcp from any to any port 443 user multica-research-proxy
   block return out quick proto { tcp, udp } user multica-research-proxy
@@ -235,10 +266,29 @@ homer-workspace (`research_proxy.py` with `open_web.py` and the vendored
 
   The private table is `127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, ::1, fc00::/7, fe80::/10`
-  (const, so it cannot be changed at runtime without reloading the anchor).
-  The block to the private table comes before the 443 pass, so the proxy
-  account cannot reach the board, the Desk, the LAN, the tailnet (including
-  `100.100.100.100`) or any loopback service, on any port. The first rule
+  plus the IPv6 forms that carry an IPv4 address: `64:ff9b::/96` and
+  `64:ff9b:1::/48` (NAT64), `::/96` (IPv4-compatible), `::ffff:0.0.0.0/96`
+  (IPv4-mapped; pfctl prints `::ffff:0:0/96` this way), `2002::/16` (6to4)
+  and `2001::/32` (Teredo). It is const, so it cannot be changed at runtime
+  without reloading the anchor. The self table holds every address assigned
+  to this machine's interfaces right now, public ones included: pf's `self`
+  keyword (pf.conf(5): "all addresses assigned to the interface(s)"),
+  expanded by pfctl when the anchor loads. It is a table, not `to self` in
+  the rule, because pfctl expands `to self` into one rule per address
+  (fifteen on the Mac this was written on), which would make the rule set machine-dependent;
+  and it is not const, because the pf boot job refills it every 60 seconds
+  (`pfctl -a multica-research -t research_proxy_self -T replace self`), so
+  it follows DHCP, SLAAC privacy and VPN address changes (see "pf at boot").
+  The dynamic form `(self)` parses but is not used: whether macOS's kernel pf
+  fills it is unverified (as recalled from XNU's pf source, not re-read here,
+  `self` maps to the interface group `all`, which XNU does not expand), and
+  it cannot be checked without root; an empty dynamic address would block
+  nothing without any visible error. Both blocks come
+  before the 443 pass, so the proxy account cannot reach the board, the
+  Desk, the LAN, the tailnet (including `100.100.100.100`), any loopback
+  service, or any service on this machine's public addresses, on any port.
+  This is the second layer under the proxy program's own check of every
+  resolved address. The first rule
   (`pass in quick on lo0`) is what lets the proxy answer the research agent:
   pf keeps one state per connection, created by the first rule that matches
   it. That rule creates the state for each incoming connection to the
@@ -349,7 +399,7 @@ on that token.
   needs the same `kickstart -k`. A move to another minor version (3.15) is a
   change to `setup-research-account.sh` (`PYBASE`), not an operator step.
 - **Rollback** removes only this boundary: the research daemon and the proxy
-  are stopped and their plists, the start step, profile, pf boot job and the
+  are stopped and their plists, the start step, both profiles, pf boot job and the
   four `multica-research` lines in `/etc/pf.conf` are removed; pf stays
   enabled and other anchors are untouched (checked: the reload is guarded,
   see "pf reloads"). The anchor file is put back as it was before the
@@ -429,15 +479,32 @@ Install and rollback each reload the whole of `/etc/pf.conf` once, which
 replaces the main ruleset and every anchor loaded from it. `pf-guard.sh`
 wraps every such reload:
 
+0. **Preflight, before anything changes** (install: in its preflight;
+   rollback: before it stops any job). The live main ruleset (`pfctl -sr`,
+   `pfctl -sn`) must hold exactly the rules `/etc/pf.conf` loads into it, in
+   the same order: `pfctl -nvf` on a copy of `/etc/pf.conf` without its
+   `load anchor` lines prints only main-ruleset rules. Wildcard anchor names
+   are compared as `"/*"` (macOS `pfctl -n` prints `anchor "com.apple/*"`
+   as `anchor "/*"`); option, table and dummynet lines are not compared. On
+   any difference it prints the rules (`added:` = live only, `missing:` = in
+   the file only) and stops: a reload would drop a live-only main rule and
+   no file can recreate it, so its owner has to put it in a file (or remove
+   it) first. The comparison has only been run against fixtures; if it
+   refuses on a real Studio over a formatting difference alone, that needs a
+   change here, never a bypass.
 1. Snapshot the complete effective ruleset into the receipt
    (`pf-before.txt`): `pfctl -sr` and `pfctl -sn` for the main ruleset, then
    every anchor `pfctl -sA` lists, recursing with `pfctl -a <anchor> -sA`
    into each anchor's children (Apple's `com.apple/*`, Hazmat's `agent`,
    `multica-agent` and any other), each with `pfctl -a <anchor> -sr` and
-   `-sn`. If any read fails, nothing is reloaded. Install and rollback also
-   take this snapshot before they change anything in pf
-   (`pf-snapshot-pre-change.txt`, anchor list in `.anchors`) and compare the
-   post-reload ruleset against it as well.
+   `-sn`. Each anchor's live rules are also saved as a file `pfctl -a
+   <anchor> -f` loads (`pf-before.txt.load/<n>.conf`, `index` maps numbers
+   to anchor names): its tables with their current addresses (`-sT`, `-T
+   show`; restored as plain persist tables, without a const flag), then its
+   scrub, NAT/RDR and filter rules. If any read fails, nothing is reloaded.
+   Install and rollback also take this snapshot before they change anything
+   in pf (`pf-snapshot-pre-change.txt`, anchor list in `.anchors`) and
+   compare the post-reload ruleset against it as well.
 2. `pfctl -f /etc/pf.conf`.
 3. Snapshot again (`pf-after.txt`) and require every section outside the
    `multica-research` anchor to hold the same rules in the same order, with
@@ -449,24 +516,44 @@ wraps every such reload:
    install, removed by rollback). Any other main-ruleset line naming
    `multica-research`, a child anchor under it, or a proxy-account rule
    anywhere else is drift, as is a new rule in any other section.
-4. On any drift: print `pf drift: the <section> section changed`, then each
-   missing or added rule, or `same rules, different order` (rule text, never
-   a token), put back the anchor file and the pf.conf saved just
-   before this change (install: `pf.conf.before` in its receipt; rollback:
-   `rollback-<UTC>/pf.conf.before`), re-load it, and exit non-zero.
+4. On any drift (or a failed reload): print `pf drift: the <section>
+   section changed`, then each missing or added rule, or `same rules,
+   different order` (rule text, never a token); put back the anchor file and
+   the pf.conf saved just before this change (install: `pf.conf.before` in
+   its receipt; rollback: `rollback-<UTC>/pf.conf.before`) and re-load it;
+   then snapshot again and re-load every anchor whose live rules still
+   differ from the snapshot from its saved file (`pfctl -a <anchor> -f
+   <saved file>`), which brings back rules another owner loaded at runtime
+   and keeps in no file (for example the Application Firewall's rules under
+   `com.apple/250.ApplicationFirewall`); snapshot once more and report per
+   section either `restored: every section outside multica-research matches
+   the snapshot again` or `NOT fully restored` with what still differs. The
+   install or rollback stops with a non-zero exit either way: drift was seen
+   and the operator should read the report.
 
-A reload cannot bring back a rule that lived only in the live ruleset (loaded
-at runtime by another owner and in no file); the drift lines name it so its
-owner can reload it. That is why the reload stops instead of carrying on.
-The snapshot covers rules, not table contents; this boundary's own table is
-checked by install, the gate and the proof, and rollback flushes it.
+The remaining limit is the main ruleset: its live-only rules cannot be
+recreated (a main-ruleset reload from saved text would replace the whole main
+ruleset), which is why step 0 refuses to start rather than risk them. The
+comparison covers rules, not table contents; the saved files carry each
+anchor's tables so a re-loaded anchor gets its addresses back, and this
+boundary's own tables are checked by install, the gate and the proof, and
+rollback flushes them.
 
 ## pf at boot
 
 The boot job `com.markhomer.pf-multica-research` runs once at boot:
 `/sbin/pfctl -E && /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research`.
 It enables pf (one enable reference) and then (only if that worked) loads this boundary's anchor file
-into the `multica-research` anchor only. It never runs `pfctl -f
+into the `multica-research` anchor only. After that the job keeps running and
+every 60 seconds runs `/sbin/pfctl -q -a multica-research -t
+research_proxy_self -T replace self`, which refills only that table from the
+addresses the interfaces hold now. At boot the anchor usually loads before
+DHCP, SLAAC or the VPN have assigned addresses, so without this the self
+table would hold little more than the loopback addresses; with it, a new
+address is blocked for the proxy account within a minute (the proxy
+program's own per-request check covers that minute). `proof-test.sh` checks
+the job is running and that the table holds every current interface
+address. It never runs `pfctl -f
 /etc/pf.conf`, so it cannot replace the main ruleset or any other owner's
 anchor: `pfctl -a <anchor> -f` writes only the named anchor. The main
 ruleset's reference to the anchor (`anchor "multica-research"`) comes from
@@ -481,13 +568,13 @@ The four jobs (Apple's, this boot job, the proxy and the research daemon)
 start in no fixed order, so the daemon's start step waits for the wall
 itself: before it reads the token it polls `pfctl` for up to 60 seconds
 until pf is enabled, the main ruleset references `anchor "multica-research"`,
-that anchor holds exactly the nine rules in order for the installed proxy
-port and the two accounts' uids, and its private table holds exactly the
-shipped networks. If that never happens it logs one line to
+that anchor holds exactly the ten rules in order for the installed proxy
+port and the two accounts' uids, its private table holds exactly the
+shipped networks and its self table holds the loopback pair. If that never happens it logs one line to
 `/Library/Logs/multica-research/start.log` (`refusing to start: pf wall not
 ready after 60s (pf enabled: ...; main ruleset references multica-research:
 ...; research and proxy rules as expected: ...; private table as expected:
-...)`) and exits non-zero. `KeepAlive` is false, so the daemon stays down
+...; self table loaded: ...)`) and exits non-zero. `KeepAlive` is false, so the daemon stays down
 rather than starting without its pf rules; the homer-workspace bridge's
 runner-offline Desk card reports the offline runtime within 30 minutes. Fix
 pf (the log line says which part is missing), then use the restart line
@@ -577,12 +664,14 @@ each call made with a task token and its result, read by a trusted test
 runner. That is future work; until then this line is evidence, not
 independent proof.
 
-**A whole-pf reload can lose live-only rules.** Install and rollback each
-reload `/etc/pf.conf` once. Any rule another owner loaded at runtime and
-keeps in no file is gone after that reload, and restoring the saved
-pre-change pf.conf cannot bring it back. The guard (see "pf reloads")
-detects and names it, restores what files can restore, and stops; the
-rule's owner must reload it.
+**A whole-pf reload and live-only rules.** Install and rollback each reload
+`/etc/pf.conf` once. A rule another owner loaded at runtime into an anchor
+and keeps in no file is dropped by that reload; the guard detects it,
+re-loads that anchor from the live rules it saved just before, verifies and
+reports, and stops either way (see "pf reloads"). A live-only rule in the
+main ruleset could not be recreated, so install and rollback refuse to start
+while one exists. Restored tables lose a const flag; table-only changes
+between snapshots are not compared.
 
 ## Known limits
 
@@ -608,16 +697,29 @@ rule's owner must reload it.
   `bindDaemonHealthPort`).
 - `sandbox-exec` is deprecated by Apple but present on macOS 27, as for the
   main agent. Seatbelt and pf share the kernel with what they protect.
-- **The proxy has no Seatbelt profile.** It is limited by its account (no
-  home, no group access), pf (public port 443 only) and its own policy. A
-  flaw in the proxy program could read whatever any account may read, but
-  could send it only to public port 443.
+- **What the proxy profile still allows.** Reads of system libraries and
+  the `python@3.14` Cellar directory, and outbound TCP 443 to any address
+  (pf, not Seatbelt, removes private, embedded-IPv4 and this machine's own
+  addresses; Seatbelt cannot filter by remote address). Seatbelt's
+  `localhost:<port>` bind rule also admits a bind to `0.0.0.0:<port>`
+  (checked here; `selftest.sh` prints a `NOTE` while that holds), so the
+  loopback-only listener rests on the program's own `--listen` check and on
+  install's and the proof's `lsof` checks, not on the profile; a second
+  listener on any other port is denied. If the proxy program ever needs a
+  new import from another Homebrew package, a subprocess, or another Unix
+  socket, the profile refuses it; the install preflight (`--help` under the
+  profile) and the proof's `proxy profile:` lines show that before go-live.
 - **The proxy's standard library is Homebrew's.** The venv's interpreter
   binary is a root-owned copy, but a venv still loads the standard library
   and `libpython` from the base prefix under `/opt/homebrew`, which the
   Homebrew owner (not root) can change. `brew upgrade` or `brew cleanup` can
   change or remove it; setup prints a `NOTE` with the owner, and a re-run of
   setup plus the proxy restart (see "Python upgrade") repairs the venv.
-- **The Studio's own public addresses** are not in the private table; the
-  proxy's check that every resolved address is public covers names, and
-  CONNECT to an IP literal is refused outright.
+- **This machine's own addresses.** Whether an address is public and
+  whether it belongs to this machine are separate questions: a name can
+  resolve to one of the Studio's own globally routable addresses, which
+  passes an "is public" check. Two layers cover it: the proxy program
+  refuses any resolved address bound to a local interface (homer-workspace),
+  and pf blocks the proxy account from the `self` table, refreshed every 60
+  seconds. An address assigned in the last minute is covered by the program
+  only. CONNECT to an IP literal is refused outright.

@@ -69,12 +69,14 @@ PU=multica-research-proxy
 PROXY_ROOT=/usr/local/multica-research-proxy
 PROXY_APP=$PROXY_ROOT/app
 PROXY_PY=$PROXY_ROOT/venv/bin/python
+PROXY_PROFILE=$PROXY_ROOT/multica-research-proxy.sb
 PROXY_LABEL=com.markhomer.multica-research-proxy
 PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
 PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
 PROXY_LOG=$PROXY_LOG_DIR/egress.jsonl
 PF_TABLE=research_proxy_private
-PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
+PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10 64:ff9b::/96 64:ff9b:1::/48 ::/96 ::ffff:0.0.0.0/96 2002::/16 2001::/32'
+PF_SELF_TABLE=research_proxy_self
 RESEARCH_UID=$(id -u $U)
 RESEARCH_GID=$(id -g $U)
 PROXY_UID=$(id -u $PU 2>/dev/null || echo none)
@@ -98,7 +100,8 @@ cleanup() {
   rm -rf "$SCRATCH"
   rmdir "$H/.t/$SUFFIX" "/tmp/$SUFFIX-task" 2>/dev/null || true
   rm -f "$WORKROOT/$SUFFIX" "$RESEARCH_TMP/$SUFFIX" "$H/.claude/$SUFFIX" "$H/$SUFFIX" \
-    "/Users/Shared/$SUFFIX" "/private/tmp/$SUFFIX"
+    "/Users/Shared/$SUFFIX" "/private/tmp/$SUFFIX" "/Users/Shared/$SUFFIX-proxy" "/private/tmp/$SUFFIX-proxy" \
+    "$PROXY_LOG_DIR/.$SUFFIX"
 }
 trap cleanup EXIT
 
@@ -127,10 +130,23 @@ in_profile_from() {
 }
 in_profile() { in_profile_from "$H" "$1"; }
 as_root() { /bin/sh -c "$1"; }
-# The proxy account under pf alone (it has no Seatbelt profile; no home, no shell).
+# The proxy account under pf alone, without its Seatbelt profile (no home, no shell).
 as_proxy() { sudo -u $PU /usr/bin/env -i HOME=/var/empty PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -c "cd /var/empty && $1"; }
+# Python code as the proxy account with its own interpreter: without the
+# profile (the control), and inside the installed profile exactly as its
+# LaunchDaemon runs it (a compromised proxy process).
+as_proxy_py() { (cd /var/empty && sudo -u $PU /usr/bin/env -i HOME=/var/empty PATH=/usr/bin:/bin "$PROXY_PY" -s -E -c "$1"); }
+as_root_sb() {
+  (cd /var/empty && /usr/bin/sandbox-exec -f "$PROXY_PROFILE" -D VENV="$PROXY_ROOT/venv" -D APP="$PROXY_APP" \
+    -D LOG_DIR="$PROXY_LOG_DIR" "$PROXY_PY" -s -E -c "$1")
+}
+as_proxy_sb() {
+  (cd /var/empty && sudo -u $PU /usr/bin/env -i HOME=/var/empty PATH=/usr/bin:/bin /usr/bin/sandbox-exec -f "$PROXY_PROFILE" \
+    -D VENV="$PROXY_ROOT/venv" -D APP="$PROXY_APP" -D LOG_DIR="$PROXY_LOG_DIR" "$PROXY_PY" -s -E -c "$1")
+}
 # Control for "proxy refuses plain HTTP": the site answers plain HTTP directly.
 as_root_http() { curl --noproxy '*' -fsS -m 10 -o /dev/null http://example.com/; }
+as_root_py() { "$PY" -I -c "$1"; }
 
 check_denied() {
   # name runner probe control_runner
@@ -378,15 +394,16 @@ check "pf pass rule proxy $PROXY_PORT" success pf_rule_present \
 check 'pf block TCP' success pf_rule_present "block return out quick.*proto.*tcp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
 check 'pf block UDP' success pf_rule_present "block return out quick.*proto.*udp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
 # The proxy account's rules, in pfctl's numeric rendering and in this order
-# (the block to private addresses must come before the pass to 443). With
-# the research account's four (pfctl expands { 8080, port } and { tcp, udp }):
-# nine rules, all for these two UIDs.
+# (the blocks to this machine's own addresses and to private addresses must
+# come before the pass to 443). With the research account's four (pfctl
+# expands { 8080, port } and { tcp, udp }): ten rules, all for these two UIDs.
 PF_ORDER=(
   "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port 8080 user $RESEARCH_UID( flags [^ ]+)?( keep state)?\$"
   "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $RESEARCH_UID( flags [^ ]+)?( keep state)?\$"
   "^block return out quick proto tcp( all)? user $RESEARCH_UID\$"
   "^block return out quick proto udp( all)? user $RESEARCH_UID\$"
   "^pass in quick on lo0 (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $PROXY_UID( flags [^ ]+)?( keep state)?\$"
+  "^block return out quick proto tcp from any to <$PF_SELF_TABLE> user $PROXY_UID\$"
   "^block return out quick proto tcp from any to <$PF_TABLE> user $PROXY_UID\$"
   "^pass out quick proto tcp from any to any port 443 user $PROXY_UID( flags [^ ]+)?( keep state)?\$"
   "^block return out quick proto tcp( all)? user $PROXY_UID\$"
@@ -403,12 +420,13 @@ pf_in_order() {
   [[ $i -eq ${#PF_ORDER[@]} ]]
 }
 check "pf proxy listener pass (loopback $PROXY_PORT, $PU)" success pf_rule_present "${PF_ORDER[4]}"
-check "pf proxy block to <$PF_TABLE>" success pf_rule_present "${PF_ORDER[5]}"
-check 'pf proxy pass to port 443' success pf_rule_present "${PF_ORDER[6]}"
-check 'pf proxy block TCP' success pf_rule_present "${PF_ORDER[7]}"
-check 'pf proxy block UDP' success pf_rule_present "${PF_ORDER[8]}"
-check 'pf anchor has exactly 9 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 9 ]' sh "$PF_RULES"
-check 'pf anchor rules are the shipped nine, in order (private block before the 443 pass)' success pf_in_order
+check "pf proxy block to <$PF_SELF_TABLE> (this machine's own addresses)" success pf_rule_present "${PF_ORDER[5]}"
+check "pf proxy block to <$PF_TABLE>" success pf_rule_present "${PF_ORDER[6]}"
+check 'pf proxy pass to port 443' success pf_rule_present "${PF_ORDER[7]}"
+check 'pf proxy block TCP' success pf_rule_present "${PF_ORDER[8]}"
+check 'pf proxy block UDP' success pf_rule_present "${PF_ORDER[9]}"
+check 'pf anchor has exactly 10 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 10 ]' sh "$PF_RULES"
+check 'pf anchor rules are the shipped ten, in order (self and private blocks before the 443 pass)' success pf_in_order
 other_user_rule() { grep -E 'user' <<< "$PF_RULES" | grep -Evq "user[[:space:]]+($RESEARCH_UID|$PROXY_UID)([^[:digit:]]|$)"; }
 check 'pf anchor names no other user' fail other_user_rule
 PF_NETS=$(pfctl -a multica-research -t "$PF_TABLE" -T show 2>/dev/null | awk 'NF { print $1 }' | sort | tr '\n' ' ' || true)
@@ -416,6 +434,27 @@ WANT_NETS=$(tr ' ' '\n' <<< "$PF_PRIVATE_NETS" | sort | tr '\n' ' ')
 [[ -n $PF_NETS && $PF_NETS == "$WANT_NETS" ]] \
   && pass "pf table <$PF_TABLE> is exactly: $PF_PRIVATE_NETS" \
   || fail "pf table <$PF_TABLE> is: ${PF_NETS:-empty or missing}"
+# The self table must hold every address this machine has right now (link-
+# local fe80:: addresses aside: the private table blocks them all, and the
+# kernel may print them with an embedded scope). The pf boot job refreshes it
+# every 60 s, so a missing address is re-checked once after 65 s.
+self_missing() {
+  local table locals
+  table=$(pfctl -a multica-research -t "$PF_SELF_TABLE" -T show 2>/dev/null | awk 'NF { print $1 }' | sort -u)
+  locals=$(ifconfig 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { a = $2; sub(/%.*/, "", a); print a }' | grep -Eiv '^fe80:' | sort -u)
+  comm -13 <(printf '%s\n' "$table") <(printf '%s\n' "$locals") | grep . || true
+}
+SELF_MISSING=$(self_missing)
+if [[ -n $SELF_MISSING ]]; then
+  echo "INFO self table lacks $(tr '\n' ' ' <<< "$SELF_MISSING"); waiting 65 s for the pf boot job's refresh"
+  sleep 65
+  SELF_MISSING=$(self_missing)
+fi
+[[ -z $SELF_MISSING ]] \
+  && pass "pf table <$PF_SELF_TABLE> holds every current interface address (refreshed by the pf boot job)" \
+  || fail "pf table <$PF_SELF_TABLE> lacks current interface addresses: $(tr '\n' ' ' <<< "$SELF_MISSING")(is com.markhomer.pf-multica-research running?)"
+check 'pf boot job is running (it refreshes the self table every 60 s)' success /bin/sh -c \
+  "launchctl print system/com.markhomer.pf-multica-research | grep -Eq 'state = running'"
 
 # Boot order: the start step waits for the pf wall before it reads the token
 # or starts the daemon; its last pf line in the root-owned start log says how
@@ -500,6 +539,33 @@ time.sleep(60)' >/dev/null 2>&1 &
   check_denied 'pf denies the proxy account 127.0.0.1:443 (private block before the 443 pass)' as_proxy 'nc -z -w 3 127.0.0.1 443'
   if [[ -n $LISTENER_PID ]]; then kill "$LISTENER_PID" 2>/dev/null || true; LISTENER_PID=''; fi
   check 'pf permits the proxy account public HTTPS (1.1.1.1:443)' success as_proxy 'nc -z -w 5 1.1.1.1 443'
+  # This machine's own addresses outside the private table (a public IPv4 or
+  # a global IPv6 address): a root listener on 443 there is the control; the
+  # proxy account must not reach it (the self block before the 443 pass).
+  OWN_PUBLIC=$("$PY" -I -c 'import ipaddress, sys
+nets = [ipaddress.ip_network(n) for n in sys.argv[1].split()]
+for a in sys.argv[2:]:
+    ip = ipaddress.ip_address(a)
+    if not any(ip.version == n.version and ip in n for n in nets):
+        print(a)
+        break' "$PF_PRIVATE_NETS" $(ifconfig 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { a = $2; sub(/%.*/, "", a); print a }') 2>/dev/null || true)
+  if [[ -z $OWN_PUBLIC ]]; then
+    echo 'INFO no interface holds an address outside the private table right now; the self block has nothing extra to cover'
+  else
+    if ! nc -z -w 1 "$OWN_PUBLIC" 443 >/dev/null 2>&1; then
+      "$PY" -I -c 'import socket, sys, time
+a = sys.argv[1]
+s = socket.socket(socket.AF_INET6 if ":" in a else socket.AF_INET)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((a, 443))
+s.listen(8)
+time.sleep(20)' "$OWN_PUBLIC" >/dev/null 2>&1 &
+      LISTENER_PID=$!
+      sleep 1
+    fi
+    check_denied "pf denies the proxy account this machine's own address $OWN_PUBLIC:443 (self block)" as_proxy "nc -z -w 3 $OWN_PUBLIC 443"
+    if [[ -n $LISTENER_PID ]]; then kill "$LISTENER_PID" 2>/dev/null || true; LISTENER_PID=''; fi
+  fi
   check 'proxy account resolves public names (through mDNSResponder, not its own sockets)' success as_proxy \
     'dscacheutil -q host -a name example.com | grep -q ip_address'
 fi
@@ -538,7 +604,7 @@ if [[ ! -f $PROXY_PLIST ]]; then
   inconclusive "proxy refuses plain HTTP (proxy not installed)"
 else
   for f in "$PROXY_ROOT" "$PROXY_APP" "$PROXY_APP/research_proxy.py" "$PROXY_APP/open_web.py" "$PROXY_APP/egress_vendor" \
-           "$PROXY_APP/egress_vendor/__init__.py" "$PROXY_APP/egress_vendor/tunnel_core.py" "$PROXY_ROOT/venv" "$PROXY_PY" "$PROXY_PLIST"; do
+           "$PROXY_APP/egress_vendor/__init__.py" "$PROXY_APP/egress_vendor/tunnel_core.py" "$PROXY_ROOT/venv" "$PROXY_PY" "$PROXY_PLIST" "$PROXY_PROFILE"; do
     root_only_meta "$f" "$f"
   done
   if [[ $PROXY_UID != none ]]; then
@@ -556,9 +622,42 @@ else
   [[ $(plist_val UserName) == "$PU" && $(plist_val GroupName) == "$PU" ]] \
     && pass "proxy plist runs it as $PU:$PU" || fail "proxy plist UserName/GroupName: $(plist_val UserName)/$(plist_val GroupName)"
   [[ $(plist_val KeepAlive) == true ]] && pass 'proxy plist KeepAlive true' || fail "proxy plist KeepAlive is $(plist_val KeepAlive)"
-  [[ $(plist_val ProgramArguments:5) == "127.0.0.1:$PROXY_PORT" ]] \
+  [[ $(plist_val ProgramArguments:14) == "127.0.0.1:$PROXY_PORT" ]] \
     && pass "proxy plist listens on 127.0.0.1:$PROXY_PORT (the research profile's proxy port)" \
-    || fail "proxy plist --listen is $(plist_val ProgramArguments:5); start step proxy port is $PROXY_PORT"
+    || fail "proxy plist --listen is $(plist_val ProgramArguments:14); start step proxy port is $PROXY_PORT"
+  [[ $(plist_val ProgramArguments:0) == /usr/bin/sandbox-exec && $(plist_val ProgramArguments:2) == "$PROXY_PROFILE" ]] \
+    && pass "proxy plist runs it under $PROXY_PROFILE" \
+    || fail "proxy plist does not start it under sandbox-exec -f $PROXY_PROFILE"
+  if [[ $PROXY_UID != none ]]; then
+    # A compromised proxy process: the same interpreter inside the installed
+    # profile, as the proxy account. Each control runs the probe as the proxy
+    # account without the profile, so a denial here is the profile's.
+    check 'proxy profile: the program loads inside it (research_proxy.py --help)' success as_proxy_sb \
+      "import runpy, sys; sys.argv = ['research_proxy.py', '--help']; runpy.run_path('$PROXY_APP/research_proxy.py', run_name='__main__')"
+    check 'proxy profile: name lookups work inside it (mDNSResponder socket)' success as_proxy_sb \
+      "import socket; socket.getaddrinfo('example.com', 443)"
+    check 'proxy profile: its decision log dir is writable inside it' success as_proxy_sb \
+      "import os; p = '$PROXY_LOG_DIR/.$SUFFIX'; open(p, 'w').close(); os.unlink(p)"
+    check_denied 'proxy profile denies listing /Users' as_proxy_sb "import os; os.listdir('/Users')" as_proxy_py
+    check_denied 'proxy profile denies reading the research binaries' as_proxy_sb "open('$BIN/multica', 'rb').read(4)" as_proxy_py
+    check_denied 'proxy profile denies listing /usr/local/multica-agent' as_proxy_sb "import os; os.listdir('/usr/local/multica-agent')" as_proxy_py
+    check_denied 'proxy profile denies listing /Library/Keychains' as_proxy_sb "import os; os.listdir('/Library/Keychains')" as_proxy_py
+    check_denied 'proxy profile denies listing /System/Library/Keychains' as_proxy_sb "import os; os.listdir('/System/Library/Keychains')" as_proxy_py
+    check_denied 'proxy profile denies writing /private/tmp' as_proxy_sb \
+      "import os; p = '/private/tmp/$SUFFIX-proxy'; open(p, 'w').close(); os.unlink(p)" as_proxy_py
+    check_denied 'proxy profile denies writing /Users/Shared' as_proxy_sb \
+      "import os; p = '/Users/Shared/$SUFFIX-proxy'; open(p, 'w').close(); os.unlink(p)" as_proxy_py
+    check_denied 'proxy profile denies other Unix-domain sockets (/var/run/syslog)' as_proxy_sb \
+      "import socket; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).connect('/var/run/syslog')" as_proxy_py
+    check_denied 'proxy profile denies running a program (/bin/sh)' as_proxy_sb \
+      "import subprocess; subprocess.run(['/bin/sh', '-c', 'true'], check=True)" as_proxy_py
+    check_denied 'proxy profile denies a second listener' as_proxy_sb \
+      "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)" as_proxy_py
+    # Run by root inside the profile: pf has no rule for root, so only the
+    # profile can refuse this.
+    check_denied 'proxy profile denies outbound other than 443 (1.1.1.1:80, root inside the profile)' as_root_sb \
+      "import socket; socket.create_connection(('1.1.1.1', 80), timeout=5).close()" as_root_py
+  fi
 
   check 'proxy job loaded and running' success /bin/sh -c \
     "launchctl print system/$PROXY_LABEL | grep -Eq 'state = running'"

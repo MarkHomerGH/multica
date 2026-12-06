@@ -3,22 +3,35 @@
 <!--
   The research wall proxy: the research agent's only way to the internet
   (HTTPS to public addresses only). launchd starts it directly as
-  multica-research-proxy, an account other than multica-research. install.sh
-  substitutes __RESEARCH_PROXY_PORT__. The interpreter and the program are
-  root-owned (setup-research-account.sh); -s and -E keep the user site and
-  every PYTHON* variable out (not -I: the program imports its own modules
-  from its directory). KeepAlive is true: the proxy holds no limit, token or
-  state, so a restart weakens nothing, and while it is down the agent simply
-  has no web access; launchd waits ThrottleInterval seconds between restarts,
-  so a crash loop cannot spin. Its decisions go to egress.jsonl (destinations
-  only); launchd's own stdout/stderr for it go to the root-owned research log
-  directory, never into a directory the proxy account owns.
+  multica-research-proxy, an account other than multica-research, inside its
+  own default-deny Seatbelt profile (multica-research-proxy.sb: reads only its
+  interpreter, standard library and program, writes only its decision log,
+  listens only on the loopback port, connects only to port 443 and
+  mDNSResponder). install.sh substitutes __RESEARCH_PROXY_PORT__. The
+  profile, interpreter and program are root-owned; -s and -E keep the user
+  site and every PYTHON* variable out (not -I: the program imports its own
+  modules from its directory). KeepAlive is true: the proxy holds no limit,
+  token or state, so a restart weakens nothing, and while it is down the agent
+  simply has no web access; launchd waits ThrottleInterval seconds between
+  restarts, so a crash loop cannot spin. Its decisions go to egress.jsonl
+  (destinations only); launchd's own stdout/stderr for it go to the
+  root-owned research log directory, never into a directory the proxy
+  account owns.
 -->
 <plist version="1.0"><dict>
   <key>Label</key><string>com.markhomer.multica-research-proxy</string>
   <key>UserName</key><string>multica-research-proxy</string>
   <key>GroupName</key><string>multica-research-proxy</string>
   <key>ProgramArguments</key><array>
+    <string>/usr/bin/sandbox-exec</string>
+    <string>-f</string>
+    <string>/usr/local/multica-research-proxy/multica-research-proxy.sb</string>
+    <string>-D</string>
+    <string>VENV=/usr/local/multica-research-proxy/venv</string>
+    <string>-D</string>
+    <string>APP=/usr/local/multica-research-proxy/app</string>
+    <string>-D</string>
+    <string>LOG_DIR=/Library/Logs/multica-research-proxy</string>
     <string>/usr/local/multica-research-proxy/venv/bin/python</string>
     <string>-s</string>
     <string>-E</string>

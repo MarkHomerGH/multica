@@ -14,8 +14,11 @@
 #               exactly what that install attempt recorded, nothing else.
 #               install.sh runs this mode itself when it fails; run it by hand
 #               if that undo was interrupted.
-# Every whole-pf reload goes through pf-guard.sh (snapshot, reload, compare,
-# restore this run's saved pre-change pf.conf on drift).
+# Every whole-pf reload goes through pf-guard.sh: before anything changes, the
+# live main ruleset must be exactly what /etc/pf.conf loads (else it stops);
+# then snapshot (with every anchor's live rules saved as a loadable file),
+# reload, compare, and on drift restore this run's saved pre-change pf.conf
+# and re-load each changed anchor from its saved rules.
 set -euo pipefail
 
 DRY=0
@@ -50,6 +53,7 @@ BOOT_LABEL=com.markhomer.pf-multica-research
 BOOT_PLIST=/Library/LaunchDaemons/$BOOT_LABEL.plist
 PROXY_LABEL=com.markhomer.multica-research-proxy
 PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
+PROXY_PROFILE=/usr/local/multica-research-proxy/multica-research-proxy.sb
 PROFILE=/usr/local/multica-research/multica-research.sb
 START=/usr/local/multica-research/bin/start-research-daemon.sh
 ANCHOR=multica-research
@@ -108,6 +112,19 @@ if [[ $DRY -eq 0 ]]; then
   source "$HERE/pf-guard.sh"
   install -d -o root -g wheel -m 0700 "$RB"
 fi
+# Whether this run reloads pf: complete mode always; incomplete mode only when
+# that attempt reloaded pf and did not already restore it.
+WILL_RELOAD=0
+if [[ $MODE == complete ]] || { has pf-reload-started && ! has pf-restored; }; then WILL_RELOAD=1; fi
+# Before any change (jobs included): a reload must not be able to drop a rule
+# that lives only in the live main ruleset.
+if [[ $WILL_RELOAD -eq 1 ]]; then
+  say "pf preflight: the live main ruleset (pfctl -sr, -sn) must be exactly what /etc/pf.conf loads (pfctl -nvf)"
+  if [[ $DRY -eq 0 ]] && ! pf_main_matches_conf "$RB"; then
+    echo "rollback stopped before any change: the live main pf ruleset differs from /etc/pf.conf (lines above); the research wall is still in place" >&2
+    exit 1
+  fi
+fi
 
 # Save this run's pre-change pf.conf and anchor file: the restore step on a
 # failed or drifting reload puts back exactly these.
@@ -140,15 +157,15 @@ guarded_reload() {
   say "guarded reload: snapshot every ruleset and anchor to $RB/pf-before.txt, pfctl -f /etc/pf.conf, compare, restore $RB/pf.conf.before on drift"
   [[ $DRY -eq 0 ]] || return 0
   if ! pf_guarded_reload "$RB" rollback_pf_restore; then
-    echo "rollback stopped: pf drift or reload failure; /etc/pf.conf and the anchor file are back as they were before this rollback" >&2
+    echo "rollback stopped: pf drift or reload failure; /etc/pf.conf, the anchor file and every changed anchor were restored as reported above" >&2
     echo "the research daemon and proxy stay stopped; resolve the drift above, then re-run rollback.sh --receipt $RECEIPT" >&2
     exit 1
   fi
   # Also against the snapshot taken before this rollback changed pf.conf.
   if ! pf_compare "$RB/pf-snapshot-pre-change.txt" "$RB/pf-after.txt" > "$RB/pf-drift-pre-change.txt"; then
     cat "$RB/pf-drift-pre-change.txt" >&2
-    rollback_pf_restore || echo 'pf: RESTORE FAILED; inspect /etc/pf.conf and pfctl -sr now' >&2
-    echo "rollback stopped: rules outside multica-research differ from the pre-change snapshot; pf.conf restored" >&2
+    pf_restore "$RB/pf-snapshot-pre-change.txt" "$RB" rollback_pf_restore || true
+    echo "rollback stopped: rules outside multica-research differed from the pre-change snapshot; restore attempted (report above)" >&2
     exit 1
   fi
 }
@@ -173,7 +190,7 @@ if [[ $MODE == complete ]]; then
   run rm -f "$DAEMON_PLIST" "$START" "$PROFILE"
   say "launchctl bootout system/$PROXY_LABEL (not-loaded tolerated)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$PROXY_LABEL" 2>/dev/null || true; fi
-  run rm -f "$PROXY_PLIST"
+  run rm -f "$PROXY_PLIST" "$PROXY_PROFILE"
   say "launchctl bootout system/$BOOT_LABEL (not-loaded tolerated)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
   run rm -f "$BOOT_PLIST"
@@ -216,7 +233,7 @@ if has files-installed.txt; then
   FILES=()
   while IFS= read -r dest; do
     case $dest in
-      "$PROFILE"|"$START"|"$DAEMON_PLIST"|"$BOOT_PLIST"|"$PROXY_PLIST") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
+      "$PROFILE"|"$START"|"$DAEMON_PLIST"|"$BOOT_PLIST"|"$PROXY_PLIST"|"$PROXY_PROFILE") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
       *) echo "ignoring unexpected path in files-installed.txt: $dest" >&2 ;;
     esac
   done < "$RECEIPT/files-installed.txt"

@@ -12,8 +12,9 @@
 #   3. waits (at most 60 s) for the pf wall: pf enabled, the main ruleset
 #      referencing the multica-research anchor, that anchor holding exactly
 #      the research and proxy rules for this proxy port and the two accounts'
-#      uids, in order, and its private-address table holding exactly the
-#      shipped networks; if it never appears, logs one line and exits
+#      uids, in order, its private-address table holding exactly the shipped
+#      networks and its self table holding at least the loopback pair; if it
+#      never appears, logs one line and exits
 #      non-zero (no daemon);
 #   4. reads the Claude token from the root-owned token file into the
 #      environment (never argv, never logged);
@@ -185,13 +186,18 @@ log "leftover $U processes before start: $FOUND found, $LEFT remaining after SIG
 # exactly the shipped rules as pfctl expands them, in this order (PF_SLOTS):
 # the research account's pass to 8080 and to the proxy port and its TCP and
 # UDP blocks, then the proxy account's loopback listener pass, its block to
-# the private table, its pass to port 443 and its TCP and UDP blocks; and the
-# private table holding exactly PF_PRIVATE_NETS. KeepAlive is false, so a
+# this machine's own addresses (the self table), its block to the private
+# table, its pass to port 443 and its TCP and UDP blocks; the private table
+# holding exactly PF_PRIVATE_NETS; and the self table (filled from pf's `self`,
+# refreshed by the pf boot job) holding at least PF_SELF_REQUIRED, which every
+# `self` expansion contains. KeepAlive is false, so a
 # timeout leaves the daemon down until a restart; the bridge's runner-offline
 # Desk card reports it.
-PF_SLOTS='research-8080 research-proxy research-block-tcp research-block-udp proxy-listener proxy-private-block proxy-443 proxy-block-tcp proxy-block-udp'
+PF_SLOTS='research-8080 research-proxy research-block-tcp research-block-udp proxy-listener proxy-self-block proxy-private-block proxy-443 proxy-block-tcp proxy-block-udp'
 PF_TABLE=research_proxy_private
-PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
+PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10 64:ff9b::/96 64:ff9b:1::/48 ::/96 ::ffff:0.0.0.0/96 2002::/16 2001::/32'
+PF_SELF_TABLE=research_proxy_self
+PF_SELF_REQUIRED='127.0.0.1 ::1'
 # pf_anchor_slots UID PROXY_UID: reads `pfctl -a multica-research -sr` on
 # stdin and prints one slot name per rule, in order ("other" for any rule
 # that is not exactly one of the shipped ones for these uids).
@@ -211,6 +217,7 @@ pf_anchor_slots() {
       if [[ ${BASH_REMATCH[3]} == "$puid" && ${BASH_REMATCH[2]} == "$PROXY_PORT" ]]; then slot=proxy-listener; fi
     elif [[ $line =~ ^block\ return\ out\ quick\ proto\ tcp\ from\ any\ to\ \<([a-z_]+)\>\ user\ ([0-9]+)$ ]]; then
       if [[ ${BASH_REMATCH[1]} == "$PF_TABLE" && ${BASH_REMATCH[2]} == "$puid" ]]; then slot=proxy-private-block; fi
+      if [[ ${BASH_REMATCH[1]} == "$PF_SELF_TABLE" && ${BASH_REMATCH[2]} == "$puid" ]]; then slot=proxy-self-block; fi
     elif [[ $line =~ ^pass\ out\ quick\ proto\ tcp\ from\ any\ to\ any\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
       if [[ ${BASH_REMATCH[1]} == 443 && ${BASH_REMATCH[2]} == "$puid" ]]; then slot=proxy-443; fi
     fi
@@ -218,15 +225,16 @@ pf_anchor_slots() {
   done
 }
 # pf_wall_ready UID PROXY_UID: 0 when ready; sets PF_ENABLED, PF_REFERENCED,
-# PF_RULES and PF_NETS.
+# PF_RULES, PF_NETS and PF_SELF.
 pf_wall_ready() {
-  local uid=$1 puid=$2 info main rules table slots nets want
-  PF_ENABLED=no PF_REFERENCED=no PF_RULES=no PF_NETS=no
+  local uid=$1 puid=$2 info main rules table selft slots nets want addr
+  PF_ENABLED=no PF_REFERENCED=no PF_RULES=no PF_NETS=no PF_SELF=no
   # Whole outputs first, then match (no early-exit grep on a pipe under pipefail).
   info=$("$PFCTL" -s info 2>/dev/null) || info=''
   main=$("$PFCTL" -sr 2>/dev/null) || main=''
   rules=$("$PFCTL" -a "$PF_ANCHOR" -sr 2>/dev/null) || rules=''
   table=$("$PFCTL" -a "$PF_ANCHOR" -t "$PF_TABLE" -T show 2>/dev/null) || table=''
+  selft=$("$PFCTL" -a "$PF_ANCHOR" -t "$PF_SELF_TABLE" -T show 2>/dev/null) || selft=''
   if /usr/bin/grep -Eq '^Status: Enabled( |$)' <<< "$info"; then PF_ENABLED=yes; fi
   if /usr/bin/grep -Eq "^anchor \"$PF_ANCHOR\"( |\$)" <<< "$main"; then PF_REFERENCED=yes; fi
   slots=$(pf_anchor_slots "$uid" "$puid" <<< "$rules" | /usr/bin/tr '\n' ' ')
@@ -234,7 +242,11 @@ pf_wall_ready() {
   nets=$(/usr/bin/awk 'NF { print $1 }' <<< "$table" | /usr/bin/sort | /usr/bin/tr '\n' ' ')
   want=$(/usr/bin/tr ' ' '\n' <<< "$PF_PRIVATE_NETS" | /usr/bin/sort | /usr/bin/tr '\n' ' ')
   if [[ -n $nets && $nets == "$want" ]]; then PF_NETS=yes; fi
-  [[ $PF_ENABLED == yes && $PF_REFERENCED == yes && $PF_RULES == yes && $PF_NETS == yes ]]
+  PF_SELF=yes
+  for addr in $PF_SELF_REQUIRED; do
+    /usr/bin/awk -v a="$addr" 'NF && $1 == a { f = 1 } END { exit !f }' <<< "$selft" || PF_SELF=no
+  done
+  [[ $PF_ENABLED == yes && $PF_REFERENCED == yes && $PF_RULES == yes && $PF_NETS == yes && $PF_SELF == yes ]]
 }
 RESEARCH_UID=$(/usr/bin/id -u "$U") || die "account $U missing"
 [[ $RESEARCH_UID =~ ^[0-9]+$ && $RESEARCH_UID -ne 0 ]] || die "account $U has an invalid uid"
@@ -243,7 +255,7 @@ PROXY_UID=$(/usr/bin/id -u "$PROXY_U") || die "account $PROXY_U missing (setup-r
 PF_WAITED=0
 until pf_wall_ready "$RESEARCH_UID" "$PROXY_UID"; do
   if (( PF_WAITED >= PF_WAIT_SECONDS )); then
-    die "pf wall not ready after ${PF_WAIT_SECONDS}s (pf enabled: $PF_ENABLED; main ruleset references $PF_ANCHOR: $PF_REFERENCED; research and proxy rules as expected: $PF_RULES; private table as expected: $PF_NETS)"
+    die "pf wall not ready after ${PF_WAIT_SECONDS}s (pf enabled: $PF_ENABLED; main ruleset references $PF_ANCHOR: $PF_REFERENCED; research and proxy rules as expected: $PF_RULES; private table as expected: $PF_NETS; self table loaded: $PF_SELF)"
   fi
   /bin/sleep "$PF_POLL_SECONDS"
   PF_WAITED=$((PF_WAITED + PF_POLL_SECONDS))

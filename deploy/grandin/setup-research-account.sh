@@ -17,7 +17,9 @@
 #                  egress_vendor/__init__.py, egress_vendor/tunnel_core.py
 #
 # The Claude token is NOT staged: it is entered later by hidden prompt with
-# research-boundary/enter-claude-token.sh. The LaunchDaemons are installed by
+# research-boundary/enter-claude-token.sh. The LaunchDaemons and the proxy's
+# Seatbelt profile (research-boundary/multica-research-proxy.sb, which reads
+# only the python@3.14 Cellar directory checked below) are installed by
 # research-boundary/install.sh, not here.
 #
 # Idempotent: re-running repairs both accounts, ownership, binaries, CLI
@@ -149,6 +151,14 @@ chmod -R go-w "$VENV"
 GOT=$("$VENV/bin/python" -I -c 'import sys; print(sys.version.split()[0])')
 [[ $GOT == "$PY_VERSION" ]] || { echo "venv python is $GOT, expected $PY_VERSION"; exit 1; }
 BASE=$("$VENV/bin/python" -I -c 'import sys; print(sys.base_prefix)')
+# The proxy's Seatbelt profile reads Homebrew only under this Cellar directory
+# and executes only the framework's Python.app there; refuse a venv that
+# would need anything else.
+BASE_REAL=$(cd "$BASE" && pwd -P)
+[[ $BASE_REAL == /opt/homebrew/Cellar/python@3.14/*/Frameworks/Python.framework/Versions/3.14 ]] \
+  || { echo "refusing: the venv's base $BASE_REAL is not under /opt/homebrew/Cellar/python@3.14 (multica-research-proxy.sb reads only that)"; exit 1; }
+[[ -x $BASE_REAL/Resources/Python.app/Contents/MacOS/Python ]] \
+  || { echo "refusing: $BASE_REAL/Resources/Python.app/Contents/MacOS/Python missing (the profile's only other executable)"; exit 1; }
 {
   echo "python $GOT"
   echo "source $PYBASE -> $(realpath "$PYBASE")"

@@ -1,0 +1,95 @@
+;; Grandin research wall proxy (spec v0.8 section 7): the Seatbelt profile the
+;; proxy runs under, as multica-research-proxy, inside its LaunchDaemon
+;; (com.markhomer.multica-research-proxy). Default deny. A compromised proxy
+;; process may read only its interpreter, the standard library, its program
+;; and system libraries; write only its decision log directory; listen only on
+;; its loopback port; connect only to TCP port 443 (pf narrows that further to
+;; public addresses that are not this machine's) and to mDNSResponder's socket
+;; for name lookups. No fork, no exec of anything but its own interpreter, no
+;; other Unix-domain socket, no Mach service.
+;;
+;; Parameters (sandbox-exec -D, fixed in the root-owned plist):
+;;   VENV     /usr/local/multica-research-proxy/venv
+;;   APP      /usr/local/multica-research-proxy/app
+;;   LOG_DIR  /Library/Logs/multica-research-proxy
+;; install.sh substitutes __RESEARCH_PROXY_PORT__.
+(version 1)
+(deny default)
+
+;; The interpreter: sandbox-exec execs the venv's root-owned copy of Homebrew's
+;; python3.14 (setup-research-account.sh, `venv --copies`). That copy is the
+;; framework build's launcher stub, which replaces itself with the framework's
+;; Python.app interpreter. Nothing else may be executed, and the proxy never
+;; forks (threads only).
+(allow process-exec (literal (string-append (param "VENV") "/bin/python")))
+(allow process-exec (regex #"^/opt/homebrew/Cellar/python@3\.14/[^/]+/Frameworks/Python\.framework/Versions/3\.14/Resources/Python\.app/Contents/MacOS/Python$"))
+
+;; System loader and libraries. The interpreter's start-up path resolution
+;; reads these system parents; every other parent below is metadata only
+;; (lookup through it, no listing).
+(allow file-read* (literal "/"))
+(allow file-read* (literal "/private"))
+(allow file-read* (literal "/private/var"))
+(allow file-read* (literal "/var"))
+(allow file-read* (literal "/usr"))
+(allow file-read* (literal "/System"))
+(allow file-read-metadata (literal "/usr/local"))
+(allow file-read-metadata (literal "/usr/local/multica-research-proxy"))
+(allow file-read-metadata (literal "/opt"))
+(allow file-read-metadata (literal "/Library"))
+(allow file-read-metadata (literal "/Library/Logs"))
+(allow file-read* (subpath "/usr/lib"))
+(allow file-read* (subpath "/System/Library"))
+(allow file-read* (subpath "/System/Cryptexes"))
+(allow file-read* (subpath "/System/Volumes/Preboot/Cryptexes"))
+(allow file-read* (literal "/dev/urandom"))
+(allow file-read* (literal "/dev/null"))
+(allow file-write* (literal "/dev/null"))
+
+;; Homebrew's Python 3.14, which the venv links to by absolute path
+;; (Cellar/python@3.14/<version>/.../Python) and whose standard library it
+;; loads (sys.base_prefix is the opt/python@3.14 symlink into the same Cellar
+;; directory). The whole python@3.14 Cellar directory, not one patch version,
+;; so a `brew upgrade` plus the setup re-run needs no new profile. Of the rest
+;; of Homebrew only the directories and the symlink on the way can be looked
+;; up (not listed): the optional ssl, lzma and zstd modules (OpenSSL, xz,
+;; zstd) then fail to import, which the standard library tolerates and the
+;; proxy never uses.
+(allow file-read-metadata (literal "/opt/homebrew"))
+(allow file-read-metadata (literal "/opt/homebrew/opt"))
+(allow file-read-metadata (literal "/opt/homebrew/opt/python@3.14"))
+(allow file-read-metadata (literal "/opt/homebrew/Cellar"))
+(allow file-read* (subpath "/opt/homebrew/Cellar/python@3.14"))
+
+;; The venv (pyvenv.cfg, the interpreter) and the program, read-only.
+(allow file-read* (subpath (param "VENV")))
+(allow file-read* (subpath (param "APP")))
+
+;; The only writable place: the decision log directory.
+(allow file-read* file-write* (subpath (param "LOG_DIR")))
+
+;; Network: listen on the loopback port, accept the research agent's
+;; connections there, connect out to TCP 443 only. pf's proxy-account rules
+;; then refuse this machine's own addresses and every private, loopback,
+;; link-local, tailnet and IPv4-embedding IPv6 range.
+(allow network-bind (local tcp "localhost:__RESEARCH_PROXY_PORT__"))
+(allow network-inbound (local tcp "localhost:__RESEARCH_PROXY_PORT__"))
+(allow network-outbound (remote tcp "*:443"))
+;; Name lookups: getaddrinfo asks mDNSResponder over this one Unix-domain
+;; socket; mDNSResponder, under its own account, sends the queries (README
+;; "DNS: no port 53 rule"). Every other Unix-domain socket stays denied.
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+
+;; LAST rules (last match wins), explicit even where default deny already
+;; applies: every home, the Keychains, the research agent's tree (binaries and
+;; the Claude token), the main agent's tree, and the security services.
+(deny file-read* file-write* (subpath "/Users"))
+(deny file-read* file-write* (subpath "/usr/local/multica-research"))
+(deny file-read* file-write* (subpath "/usr/local/multica-agent"))
+(deny file-read* file-write* (subpath "/Library/Keychains"))
+(deny file-read* file-write* (subpath "/private/var/db/SystemKey"))
+(deny mach-lookup (global-name "com.apple.SecurityServer"))
+(deny mach-lookup (global-name "com.apple.securityd"))
+(deny mach-lookup (global-name "com.apple.security.agent"))
+;; Final rule: system trust Keychains, inside the /System/Library read grant.
+(deny file-read* file-write* (subpath "/System/Library/Keychains"))

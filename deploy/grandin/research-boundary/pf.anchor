@@ -1,7 +1,9 @@
-table <research_proxy_private> const { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, ::1, fc00::/7, fe80::/10 }
+table <research_proxy_private> const { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, ::1, fc00::/7, fe80::/10, 64:ff9b::/96, 64:ff9b:1::/48, ::/96, ::ffff:0.0.0.0/96, 2002::/16, 2001::/32 }
+table <research_proxy_self> { self }
 pass out quick proto tcp from any to 127.0.0.1 port { 8080, __RESEARCH_PROXY_PORT__ } user multica-research
 block return out quick proto { tcp, udp } user multica-research
 pass in quick on lo0 proto tcp from any to 127.0.0.1 port __RESEARCH_PROXY_PORT__ user multica-research-proxy
+block return out quick proto tcp from any to <research_proxy_self> user multica-research-proxy
 block return out quick proto tcp from any to <research_proxy_private> user multica-research-proxy
 pass out quick proto tcp from any to any port 443 user multica-research-proxy
 block return out quick proto { tcp, udp } user multica-research-proxy

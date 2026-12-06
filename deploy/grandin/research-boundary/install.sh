@@ -61,14 +61,19 @@ PU=multica-research-proxy
 PROXY_ROOT=/usr/local/multica-research-proxy
 PROXY_APP=$PROXY_ROOT/app
 PROXY_PY=$PROXY_ROOT/venv/bin/python
+PROXY_PROFILE=$PROXY_ROOT/multica-research-proxy.sb
 PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
 PROXY_LABEL=com.markhomer.multica-research-proxy
 PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
 PROXY_OUT_LOG=$LOG_DIR/proxy.out.log
 PROXY_LISTEN_WAIT=20
 PF_TABLE=research_proxy_private
-PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
-SOURCES=(pf.anchor multica-research.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist" pf-guard.sh proxy-listen.sh rollback.sh)
+PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10 64:ff9b::/96 64:ff9b:1::/48 ::/96 ::ffff:0.0.0.0/96 2002::/16 2001::/32'
+# This machine's own addresses (pf's `self`, expanded when the anchor loads
+# and refreshed every 60 s by the pf boot job); always holds the loopback pair.
+PF_SELF_TABLE=research_proxy_self
+PF_SELF_REQUIRED='127.0.0.1 ::1'
+SOURCES=(pf.anchor multica-research.sb multica-research-proxy.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist" pf-guard.sh proxy-listen.sh rollback.sh)
 
 say() { printf '+ %s\n' "$*"; }
 run() { say "$*"; if [[ $DRY -eq 0 ]]; then "$@"; fi; }
@@ -103,7 +108,7 @@ confirm_service_loaded() {
 }
 
 # Render the shipped files with this install's values. The proxy port goes
-# into the anchor, the profile, the start step and the proxy plist; the
+# into the anchor, both profiles, the start step and the proxy plist; the
 # account's Darwin temp dir goes into the start step only.
 render() {
   local src=$1 dst=$2 tmpdir=${3:-}
@@ -115,8 +120,8 @@ render() {
 
 # The anchor's exact rule set, in pfctl's numeric rendering, in order: the
 # research account's two passes and two blocks, then the proxy account's
-# loopback listener pass, its block to the private table, its pass to 443 and
-# its two blocks. (The start step's readiness gate and proof-test.sh check
+# loopback listener pass, its block to this machine's own addresses, its block
+# to the private table, its pass to 443 and its two blocks. (The start step's readiness gate and proof-test.sh check
 # the same set; selftest.sh runs them against the same fixtures.)
 pf_expected_patterns() {
   local r=$RESEARCH_UID p=$PROXY_UID st='( flags [^ ]+)?( keep state)?'
@@ -126,20 +131,21 @@ pf_expected_patterns() {
     "^block return out quick proto tcp( all)? user $r\$" \
     "^block return out quick proto udp( all)? user $r\$" \
     "^pass in quick on lo0 (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $p$st\$" \
+    "^block return out quick proto tcp from any to <$PF_SELF_TABLE> user $p\$" \
     "^block return out quick proto tcp from any to <$PF_TABLE> user $p\$" \
     "^pass out quick proto tcp from any to any port 443 user $p$st\$" \
     "^block return out quick proto tcp( all)? user $p\$" \
     "^block return out quick proto udp( all)? user $p\$"
 }
 # verify_pf_rules FILE [nv]: FILE holds `pfctl -a multica-research -sr`, or
-# with "nv" the `pfctl -nvf` self-test output (its anchor reference and table
-# definition lines are skipped). Every remaining line must match the expected
+# with "nv" the `pfctl -nvf` self-test output (its anchor reference and the
+# two table definition lines are skipped). Every remaining line must match the expected
 # rule at the same position, and there must be exactly as many.
 verify_pf_rules() {
   local rules=$1 mode=${2:-} normalized want=() got=() i
   normalized=$(sed -E 's/[[:space:]]*=[[:space:]]*/ /g' "$rules") || return 1
   if [[ $mode == nv ]]; then
-    normalized=$(grep -Ev "^anchor \"$ANCHOR\" all\$|^table <$PF_TABLE> " <<< "$normalized" || true)
+    normalized=$(grep -Ev "^anchor \"$ANCHOR\" all\$|^table <($PF_TABLE|$PF_SELF_TABLE)> " <<< "$normalized" || true)
   fi
   while IFS= read -r i; do want+=("$i"); done < <(pf_expected_patterns)
   while IFS= read -r i; do [[ -z ${i//[[:space:]]/} ]] || got+=("$i"); done <<< "$normalized"
@@ -157,6 +163,16 @@ verify_pf_table() {
   got=$(awk 'NF { print $1 }' "$1" | sort | tr '\n' ' ')
   want=$(tr ' ' '\n' <<< "$PF_PRIVATE_NETS" | sort | tr '\n' ' ')
   [[ -n $got && $got == "$want" ]] || { echo "table <$PF_TABLE> is not exactly: $PF_PRIVATE_NETS" >&2; return 1; }
+}
+# verify_pf_self_table FILE: `pfctl -t research_proxy_self -T show`; this
+# machine's addresses vary, but `self` always expands to the loopback pair,
+# so their presence proves the table exists and was filled from `self`.
+verify_pf_self_table() {
+  local want
+  for want in $PF_SELF_REQUIRED; do
+    awk -v w="$want" 'NF && $1 == w { found = 1 } END { exit !found }' "$1" \
+      || { echo "table <$PF_SELF_TABLE> lacks $want (not loaded from self)" >&2; return 1; }
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -186,6 +202,8 @@ preflight() {
   bash -n "$HERE/proxy-listen.sh" || preflight_fail 'proxy-listen.sh does not parse'
   # shellcheck source=proxy-listen.sh
   source "$HERE/proxy-listen.sh"
+  # shellcheck source=pf-guard.sh
+  source "$HERE/pf-guard.sh"
 
   # Account and its paths (setup-research-account.sh ran).
   RESEARCH_UID=$(id -u $U 2>/dev/null) || preflight_fail "account $U missing; run setup-research-account.sh"
@@ -239,6 +257,12 @@ preflight() {
   # and run the real verifiers on pfctl's numeric-UID rendering.
   render "$HERE/pf.anchor" "$WORK/pf.anchor" || preflight_fail 'render pf.anchor'
   render "$HERE/multica-research.sb" "$WORK/multica-research.sb" || preflight_fail 'render profile'
+  render "$HERE/multica-research-proxy.sb" "$WORK/multica-research-proxy.sb" || preflight_fail 'render proxy profile'
+  # The proxy's own Seatbelt profile must compile and let the installed
+  # interpreter load the installed program (--help imports every module).
+  /usr/bin/sandbox-exec -f "$WORK/multica-research-proxy.sb" -D VENV="$PROXY_ROOT/venv" -D APP="$PROXY_APP" \
+    -D LOG_DIR="$PROXY_LOG_DIR" "$PROXY_PY" -s -E "$PROXY_APP/research_proxy.py" --help >/dev/null 2>&1 \
+    || preflight_fail "the proxy program does not start under multica-research-proxy.sb ($PROXY_PY $PROXY_APP/research_proxy.py --help)"
   render "$HERE/$PROXY_LABEL.plist" "$WORK/$PROXY_LABEL.plist" || preflight_fail 'render proxy plist'
   plutil -lint "$WORK/$PROXY_LABEL.plist" >/dev/null || preflight_fail 'rendered proxy plist does not lint'
   printf 'anchor "%s"\nload anchor "%s" from "%s"\n' "$ANCHOR" "$ANCHOR" "$WORK/pf.anchor" > "$WORK/main.conf"
@@ -246,10 +270,14 @@ preflight() {
   verify_pf_rules "$WORK/rules.txt" nv || { echo 'pf self-test: FAIL (rules)' >&2; exit 1; }
   sed -n "s/^table <$PF_TABLE> const { \(.*\) }\$/\1/p" "$WORK/rules.txt" | tr ' ' '\n' > "$WORK/table.txt"
   verify_pf_table "$WORK/table.txt" || { echo 'pf self-test: FAIL (table)' >&2; exit 1; }
+  sed -n "s/^table <$PF_SELF_TABLE> { \(.*\) }\$/\1/p" "$WORK/rules.txt" | tr ' ' '\n' > "$WORK/self.txt"
+  verify_pf_self_table "$WORK/self.txt" || { echo 'pf self-test: FAIL (self table)' >&2; exit 1; }
   echo 'pf self-test: PASS'
 
   if [[ $DRY -eq 0 ]]; then
     /sbin/pfctl -nf /etc/pf.conf >/dev/null || preflight_fail 'current /etc/pf.conf does not parse'
+    # A whole reload follows; it must not be able to drop a live-only main rule.
+    pf_main_matches_conf "$WORK" || preflight_fail 'the live main pf ruleset differs from what /etc/pf.conf loads (lines above)'
     [[ -z $(proxy_listeners "$PROXY_PORT") ]] \
       || preflight_fail "something already listens on TCP port $PROXY_PORT; choose another --proxy-port or stop it"
     RESEARCH_TMP=$(sudo -u $U /usr/bin/getconf DARWIN_USER_TEMP_DIR) || preflight_fail 'no Darwin temp dir for the account'
@@ -292,8 +320,6 @@ capture "$RECEIPT/multica-agent-rules-before.txt" pfctl -a multica-agent -sr
 # Complete effective ruleset before any pf change: main rules and NAT, every
 # anchor pfctl -sA lists (recursing with pfctl -a <anchor> -sA), and each
 # anchor's own rules. The guarded reload compares against this too.
-# shellcheck source=pf-guard.sh
-source "$HERE/pf-guard.sh"
 say "pfctl -sr; pfctl -sn; pfctl -sA, then pfctl -a <anchor> -sA recursively; pfctl -a <anchor> -sr and -sn for every anchor > $RECEIPT/pf-snapshot-pre-change.txt (anchor list: .anchors)"
 if [[ $DRY -eq 0 ]]; then
   pf_snapshot "$RECEIPT/pf-snapshot-pre-change.txt" \
@@ -364,8 +390,8 @@ if [[ $DRY -eq 0 ]]; then
   # Also against the snapshot taken before this install changed anything.
   if ! pf_compare "$RECEIPT/pf-snapshot-pre-change.txt" "$RECEIPT/pf-after.txt" > "$RECEIPT/pf-drift-pre-change.txt"; then
     cat "$RECEIPT/pf-drift-pre-change.txt" >&2
-    echo 'pf: rules outside multica-research differ from the pre-change snapshot; restoring the saved pre-change pf.conf' >&2
-    install_pf_restore || echo 'pf: RESTORE FAILED; inspect /etc/pf.conf and pfctl -sr now' >&2
+    echo 'pf: rules outside multica-research differ from the pre-change snapshot; restoring the saved pre-change pf.conf, then each changed anchor from its saved live rules' >&2
+    pf_restore "$RECEIPT/pf-snapshot-pre-change.txt" "$RECEIPT" install_pf_restore || true
     fail_install 'pf drift against the pre-change snapshot'
   fi
 fi
@@ -378,6 +404,9 @@ if [[ $DRY -eq 0 ]]; then
   pfctl -a "$ANCHOR" -t "$PF_TABLE" -T show > "$RECEIPT/multica-research-table.txt" 2>/dev/null \
     || fail_install "cannot read table <$PF_TABLE> in the research anchor"
   verify_pf_table "$RECEIPT/multica-research-table.txt" || fail_install 'research anchor private table does not verify'
+  pfctl -a "$ANCHOR" -t "$PF_SELF_TABLE" -T show > "$RECEIPT/multica-research-self.txt" 2>/dev/null \
+    || fail_install "cannot read table <$PF_SELF_TABLE> in the research anchor"
+  verify_pf_self_table "$RECEIPT/multica-research-self.txt" || fail_install 'research anchor self table does not verify'
   pfctl -a multica-agent -sr > "$RECEIPT/multica-agent-rules-after.txt" 2>&1 || true
   cmp -s "$RECEIPT/multica-agent-rules-before.txt" "$RECEIPT/multica-agent-rules-after.txt" \
     || fail_install 'multica-agent anchor rules changed during this install'
@@ -397,8 +426,9 @@ install_file() {
   install -o root -g wheel -m "$mode" "$src" "$dest"
 }
 
-# Profile (root-owned) and the account's named state directories.
+# Both profiles (root-owned) and the account's named state directories.
 install_file "$WORK/multica-research.sb" "$PROFILE" 0644
+install_file "$WORK/multica-research-proxy.sb" "$PROXY_PROFILE" 0644
 run install -d -o $U -g $U -m 0700 $H/multica_workspaces $H/.multica $H/.claude $H/.cache $H/.t
 run install -d -o root -g wheel -m 0755 "$LOG_DIR"
 # launchd's stdout/stderr for the proxy job: a proxy-owned file inside the
@@ -471,7 +501,7 @@ if [[ $DRY -eq 0 ]]; then
   [[ $PROXY_PID =~ ^[0-9]+$ && $(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') == "$PROXY_UID" ]] \
     || fail_install "the proxy job's process does not run as $PU"
 fi
-say 'verify effective pf: enabled, main ruleset references the anchor, anchor rules and private table verify'
+say 'verify effective pf: enabled, main ruleset references the anchor, anchor rules, private table and self table verify'
 if [[ $DRY -eq 0 ]]; then
   pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || fail_install 'pf is not enabled'
   pfctl -sr 2>/dev/null | grep -Fq "anchor \"$ANCHOR\"" || fail_install 'main ruleset does not reference the multica-research anchor'
@@ -480,6 +510,9 @@ if [[ $DRY -eq 0 ]]; then
   pfctl -a "$ANCHOR" -t "$PF_TABLE" -T show > "$RECEIPT/multica-research-table-final.txt" 2>/dev/null \
     || fail_install "cannot read table <$PF_TABLE> in the research anchor"
   verify_pf_table "$RECEIPT/multica-research-table-final.txt" || fail_install 'effective private table does not verify'
+  pfctl -a "$ANCHOR" -t "$PF_SELF_TABLE" -T show > "$RECEIPT/multica-research-self-final.txt" 2>/dev/null \
+    || fail_install "cannot read table <$PF_SELF_TABLE> in the research anchor"
+  verify_pf_self_table "$RECEIPT/multica-research-self-final.txt" || fail_install 'effective self table does not verify'
 fi
 
 # ---------------------------------------------------------------------------
