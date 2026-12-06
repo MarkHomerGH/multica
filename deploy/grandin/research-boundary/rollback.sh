@@ -6,6 +6,15 @@
 #
 #   bash rollback.sh --dry-run [--receipt RECEIPT_DIR]
 #   sudo bash rollback.sh [--receipt RECEIPT_DIR]
+#
+# Two modes, chosen from the receipt:
+#   complete    (install-complete present): remove the whole wall.
+#   incomplete  (install-started present, install-complete absent): undo
+#               exactly what that install attempt recorded, nothing else.
+#               install.sh runs this mode itself when it fails; run it by hand
+#               if that undo was interrupted.
+# Every whole-pf reload goes through pf-guard.sh (snapshot, reload, compare,
+# restore this run's saved pre-change pf.conf on drift).
 set -euo pipefail
 
 DRY=0
@@ -18,6 +27,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ $DRY -eq 0 && $EUID -ne 0 ]]; then echo 'run with sudo' >&2; exit 1; fi
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 RECEIPT_ROOT=/var/root/multica-research-boundary-receipts
 if [[ -z $RECEIPT ]]; then
   if [[ $DRY -eq 1 ]]; then
@@ -38,49 +48,181 @@ BOOT_LABEL=com.markhomer.pf-multica-research
 BOOT_PLIST=/Library/LaunchDaemons/$BOOT_LABEL.plist
 PROFILE=/usr/local/multica-research/multica-research.sb
 START=/usr/local/multica-research/bin/start-research-daemon.sh
+ANCHOR=multica-research
+ANCHOR_FILE=/etc/pf.anchors/$ANCHOR
+STANZA_SED=(
+  -e '/^# BEGIN multica-research anchor$/d'
+  -e '/^anchor "multica-research"$/d'
+  -e '/^load anchor "multica-research" from "\/etc\/pf.anchors\/multica-research"$/d'
+  -e '/^# END multica-research anchor$/d'
+)
 say() { printf '+ %s\n' "$*"; }
 run() { say "$*"; if [[ $DRY -eq 0 ]]; then "$@"; fi; }
+has() { [[ -f $RECEIPT/$1 ]]; }
 
-[[ $DRY -eq 1 || -f $RECEIPT/anchor-appended ]] || {
-  echo "receipt did not add the pf.conf stanza: $RECEIPT; use the original install receipt" >&2; exit 1;
-}
-[[ $DRY -eq 1 || -f $RECEIPT/install-complete ]] || {
-  echo "install did not complete: $RECEIPT" >&2; exit 1;
-}
-
-# Stop the daemon first, then remove its start step, profile and plist.
-say "launchctl bootout system/$LABEL (not-loaded tolerated)"
-if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
-run rm -f "$DAEMON_PLIST" "$START" "$PROFILE"
-
-say "launchctl bootout system/$BOOT_LABEL (not-loaded tolerated)"
-if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
-
-# Remove only the exact research stanza and its two marker comments.
-# Never restore a saved whole pf.conf: another owner's anchors may have changed.
-say 'mktemp /etc/pf.conf.multica-research-rollback.XXXXXX'
-say "sed -e '/^# BEGIN multica-research anchor$/d' -e '/^anchor \"multica-research\"$/d' -e '/^load anchor \"multica-research\" from \"\/etc\/pf.anchors\/multica-research\"$/d' -e '/^# END multica-research anchor$/d' /etc/pf.conf > <temporary pf.conf>"
-if [[ $DRY -eq 0 ]]; then
-  PF_TMP=$(mktemp /etc/pf.conf.multica-research-rollback.XXXXXX)
-  trap 'rm -f "$PF_TMP"' EXIT
-  sed -e '/^# BEGIN multica-research anchor$/d' \
-      -e '/^anchor "multica-research"$/d' \
-      -e '/^load anchor "multica-research" from "\/etc\/pf.anchors\/multica-research"$/d' \
-      -e '/^# END multica-research anchor$/d' \
-      /etc/pf.conf > "$PF_TMP"
+if has install-complete; then
+  MODE=complete
+elif has install-started; then
+  MODE=incomplete
+elif [[ $DRY -eq 1 ]]; then
+  MODE=complete
 else
-  PF_TMP='<temporary pf.conf>'
+  echo "not an install receipt (no install-started or install-complete): $RECEIPT" >&2; exit 1
 fi
-run pfctl -nf "$PF_TMP"
-run install -o root -g wheel -m 0644 "$PF_TMP" /etc/pf.conf
-run rm -f /etc/pf.anchors/multica-research
-run rm -f "$BOOT_PLIST"
-run pfctl -f /etc/pf.conf
-say "pfctl -a multica-research -sr (must be empty)"
+if [[ $MODE == complete && $DRY -eq 0 ]] && ! has anchor-appended; then
+  echo "receipt did not add the pf.conf stanza: $RECEIPT; use the original install receipt" >&2; exit 1
+fi
+echo "rollback mode: $MODE (receipt $RECEIPT)"
+
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+RB=$RECEIPT/rollback-$TS
 if [[ $DRY -eq 0 ]]; then
-  if [[ -n $(pfctl -a multica-research -sr 2>/dev/null) ]]; then
+  [[ -f $HERE/pf-guard.sh ]] || { echo "pf-guard.sh missing next to rollback.sh" >&2; exit 1; }
+  # shellcheck source=pf-guard.sh
+  source "$HERE/pf-guard.sh"
+  install -d -o root -g wheel -m 0700 "$RB"
+fi
+
+# Save this run's pre-change pf.conf and anchor file: the restore step on a
+# failed or drifting reload puts back exactly these.
+save_pf_state() {
+  say "cp -p /etc/pf.conf $RB/pf.conf.before; cp -p $ANCHOR_FILE $RB/anchor.before (if present)"
+  say "pfctl -sr; pfctl -sn; pfctl -sA, then pfctl -a <anchor> -sA recursively; pfctl -a <anchor> -sr and -sn for every anchor > $RB/pf-snapshot-pre-change.txt"
+  [[ $DRY -eq 0 ]] || return 0
+  cp -p /etc/pf.conf "$RB/pf.conf.before"
+  if [[ -f $ANCHOR_FILE ]]; then cp -p "$ANCHOR_FILE" "$RB/anchor.before"; fi
+  pf_snapshot "$RB/pf-snapshot-pre-change.txt" \
+    || { echo 'rollback: could not snapshot the effective pf ruleset and anchors; pf not changed' >&2; exit 1; }
+}
+rollback_pf_restore() {
+  if [[ -f $RB/anchor.before ]]; then
+    install -o root -g wheel -m 0644 "$RB/anchor.before" "$ANCHOR_FILE" || return 1
+  fi
+  pf_reload_saved "$RB/pf.conf.before"
+}
+remove_stanza() {
+  say "sed (remove the four multica-research lines) /etc/pf.conf > <temporary pf.conf>; pfctl -nf it; install it as /etc/pf.conf"
+  [[ $DRY -eq 0 ]] || return 0
+  local pf_tmp
+  pf_tmp=$(mktemp /etc/pf.conf.multica-research-rollback.XXXXXX)
+  sed "${STANZA_SED[@]}" /etc/pf.conf > "$pf_tmp" || { rm -f "$pf_tmp"; return 1; }
+  /sbin/pfctl -nf "$pf_tmp" || { rm -f "$pf_tmp"; return 1; }
+  install -o root -g wheel -m 0644 "$pf_tmp" /etc/pf.conf || { rm -f "$pf_tmp"; return 1; }
+  rm -f "$pf_tmp"
+}
+guarded_reload() {
+  say "guarded reload: snapshot every ruleset and anchor to $RB/pf-before.txt, pfctl -f /etc/pf.conf, compare, restore $RB/pf.conf.before on drift"
+  [[ $DRY -eq 0 ]] || return 0
+  if ! pf_guarded_reload "$RB" rollback_pf_restore; then
+    echo "rollback stopped: pf drift or reload failure; /etc/pf.conf and the anchor file are back as they were before this rollback" >&2
+    echo "the research daemon stays stopped; resolve the drift above, then re-run rollback.sh --receipt $RECEIPT" >&2
+    exit 1
+  fi
+  # Also against the snapshot taken before this rollback changed pf.conf.
+  if ! pf_compare "$RB/pf-snapshot-pre-change.txt" "$RB/pf-after.txt" > "$RB/pf-drift-pre-change.txt"; then
+    cat "$RB/pf-drift-pre-change.txt" >&2
+    rollback_pf_restore || echo 'pf: RESTORE FAILED; inspect /etc/pf.conf and pfctl -sr now' >&2
+    echo "rollback stopped: rules outside multica-research differ from the pre-change snapshot; pf.conf restored" >&2
+    exit 1
+  fi
+}
+flush_research_anchor() {
+  # Only after the main ruleset no longer references the anchor.
+  run /sbin/pfctl -a "$ANCHOR" -F rules
+  say "pfctl -a $ANCHOR -sr (must be empty)"
+  if [[ $DRY -eq 0 && -n $(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null) ]]; then
     echo 'multica-research anchor still has rules after reload' >&2; exit 1
   fi
+}
+
+if [[ $MODE == complete ]]; then
+  # Stop the daemon first, then remove its start step, profile and plist.
+  say "launchctl bootout system/$LABEL (not-loaded tolerated)"
+  if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
+  run rm -f "$DAEMON_PLIST" "$START" "$PROFILE"
+  say "launchctl bootout system/$BOOT_LABEL (not-loaded tolerated)"
+  if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
+  run rm -f "$BOOT_PLIST"
+
+  # Remove only the exact research stanza and its two marker comments. A
+  # saved whole pf.conf from install time is never restored: another owner's
+  # anchors may have changed since. The anchor file goes only after the
+  # guarded reload passed.
+  save_pf_state
+  remove_stanza
+  guarded_reload
+  flush_research_anchor
+  run rm -f "$ANCHOR_FILE"
+  if [[ $DRY -eq 0 ]]; then : > "$RECEIPT/rolled-back"; fi
+  echo "research daemon stopped and its wall removed (receipt $RECEIPT); pf remains enabled"
+  echo "the account, binaries and token file remain; re-run install.sh to restore the wall"
+  exit 0
 fi
-echo "research daemon stopped and its wall removed (receipt $RECEIPT); pf remains enabled"
-echo "the account, binaries and token file remain; re-run install.sh to restore the wall"
+
+# ---- incomplete: undo exactly what this attempt recorded -------------------
+if has daemon-job-bootstrapped; then
+  say "launchctl bootout system/$LABEL (this attempt bootstrapped it)"
+  if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
+fi
+if has boot-job-bootstrapped; then
+  say "launchctl bootout system/$BOOT_LABEL (this attempt bootstrapped it)"
+  if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
+fi
+
+# Installed files, newest first: put back what each replaced, or remove it.
+if has files-installed.txt; then
+  FILES=()
+  while IFS= read -r dest; do
+    case $dest in
+      "$PROFILE"|"$START"|"$DAEMON_PLIST"|"$BOOT_PLIST") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
+      *) echo "ignoring unexpected path in files-installed.txt: $dest" >&2 ;;
+    esac
+  done < "$RECEIPT/files-installed.txt"
+  for dest in "${FILES[@]+"${FILES[@]}"}"; do
+    prev=$RECEIPT/prev.$(basename "$dest")
+    if [[ -f $prev ]]; then
+      run cp -p "$prev" "$dest"
+    else
+      run rm -f "$dest"
+    fi
+  done
+fi
+
+if has pf-restored; then
+  echo 'pf: install already restored its saved pre-change pf.conf and anchor file; no pf change here'
+elif has anchor-file-written || has anchor-appended; then
+  save_pf_state
+  if has anchor-appended; then remove_stanza; fi
+  if has anchor-before; then
+    run install -o root -g wheel -m 0644 "$RECEIPT/anchor-before" "$ANCHOR_FILE"
+  elif has anchor-file-written; then
+    run rm -f "$ANCHOR_FILE"
+  fi
+  if has pf-reload-started; then
+    guarded_reload
+    if has anchor-appended; then flush_research_anchor; fi
+  else
+    echo 'pf: this attempt never reloaded pf; the live ruleset is unchanged'
+  fi
+fi
+
+# Release the pf enable reference this attempt took (pf stays enabled if any
+# other owner holds one).
+if has pf-enable-token.txt; then
+  PF_TOKEN=''
+  if [[ -r $RECEIPT/pf-enable-token.txt ]]; then
+    PF_TOKEN=$(sed -n 's/^Token[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)$/\1/p' "$RECEIPT/pf-enable-token.txt" | head -n 1)
+  fi
+  if [[ -n $PF_TOKEN ]]; then
+    say "pfctl -X $PF_TOKEN (release this attempt's pf enable reference)"
+    if [[ $DRY -eq 0 ]]; then /sbin/pfctl -X "$PF_TOKEN" >/dev/null 2>&1 || echo 'pf enable reference already released' >&2; fi
+  fi
+fi
+if [[ $DRY -eq 0 ]]; then : > "$RECEIPT/rolled-back"; fi
+echo "incomplete install undone (receipt $RECEIPT)"
+if has daemon-job-booted-out || has daemon-job-bootstrapped; then
+  echo 'research daemon: stopped (this attempt had stopped or restarted it); re-run install.sh to start it inside a complete wall'
+else
+  echo 'research daemon: left as it was before this attempt'
+fi
+echo 'directories install.sh created (account state dirs, the start log dir) remain; they hold no wall state'

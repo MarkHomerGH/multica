@@ -137,3 +137,7 @@
 (deny file-read* file-write* (subpath (string-append (param "HOME") "/.config/gcloud")))
 (deny file-read* file-write* (subpath (string-append (param "HOME") "/.azure")))
 (deny file-read* file-write* (subpath (string-append (param "HOME") "/Library/Application Support/Claude")))
+;; Final rule: system trust Keychains, inside the /System/Library read grant
+;; above. Trust evaluation goes through trustd (mach-lookup above), outside
+;; this sandbox.
+(deny file-read* file-write* (subpath "/System/Library/Keychains"))

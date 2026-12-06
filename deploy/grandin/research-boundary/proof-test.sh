@@ -5,17 +5,20 @@
 # Probes run as multica-research under the installed profile, like the daemon.
 #
 #   sudo bash proof-test.sh --main-room MAIN_ROOM_ID --research-room RESEARCH_ROOM_ID \
-#     [--agent-id RESEARCH_AGENT_ID] [--owner-user mark] [--lan-target HOST:PORT] [--postgres-port 5432]
+#     [--agent-id RESEARCH_AGENT_ID] [--owner-user mark] [--lan-target HOST:PORT] [--postgres-port 5432] \
+#     [--task-token-check ROOT_ONLY_RESULT_JSON]
 #
 # Exit 0: all PASS. Exit 1: any FAIL. Exit 3: no FAIL but some INCONCLUSIVE
-# (for example the proxy is not installed yet). Go-live needs exit 0.
+# (for example the proxy is not installed yet). Go-live needs exit 0, which
+# needs the task-token section: until the controlled test card's result file
+# is passed with --task-token-check, that line is INCONCLUSIVE (exit 3).
 set -euo pipefail
 
 usage() {
-  echo 'usage: sudo bash proof-test.sh --main-room ID --research-room ID [--agent-id ID] [--owner-user USER] [--lan-target HOST:PORT] [--postgres-port N]' >&2
+  echo 'usage: sudo bash proof-test.sh --main-room ID --research-room ID [--agent-id ID] [--owner-user USER] [--lan-target HOST:PORT] [--postgres-port N] [--task-token-check FILE]' >&2
   exit 2
 }
-MAIN_ROOM='' RESEARCH_ROOM='' AGENT_ID='' OWNER_USER=mark LAN_TARGET='' PG_PORT=5432
+MAIN_ROOM='' RESEARCH_ROOM='' AGENT_ID='' OWNER_USER=mark LAN_TARGET='' PG_PORT=5432 TASK_TOKEN_RESULT=
 while [[ $# -gt 0 ]]; do
   [[ $# -ge 2 ]] || usage
   case "$1" in
@@ -25,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --owner-user) OWNER_USER=$2 ;;
     --lan-target) LAN_TARGET=$2 ;;
     --postgres-port) PG_PORT=$2 ;;
+    --task-token-check) TASK_TOKEN_RESULT=$2 ;;
     *) usage ;;
   esac
   shift 2
@@ -52,6 +56,7 @@ START_LOG_DIR=/Library/Logs/multica-research
 RECEIPT_ROOT=/var/root/multica-research-boundary-receipts
 DAEMON_LOG=$H/.multica/daemon.log
 DAEMON_STDERR=$H/.multica/research-daemon.err.log
+DAEMON_ID_FILE=$H/.multica/daemon.id
 IN_FORCE=/Users/mark/.local/state/multica-ops/research-minutes-in-force.json
 PY=/usr/bin/python3
 RESEARCH_UID=$(id -u $U)
@@ -144,7 +149,8 @@ d=json.load(open(sys.argv[1]))
 rs=d.get("runtimes", []) if isinstance(d, dict) else d
 providers=sorted({str(r.get("provider","")) for r in rs})
 online=sum(1 for r in rs if r.get("status")=="online")
-print(len(rs), online, ",".join(providers))'
+daemons=sorted({str(r.get("daemon_id") or "-") for r in rs})
+print(len(rs), online, ",".join(providers) or "-", ",".join(daemons) or "-")'
 AGENT_PICK='import json,sys
 d=json.load(open(sys.argv[1]))
 ag=d.get("agents", []) if isinstance(d, dict) else d
@@ -157,12 +163,61 @@ print(a.get("model") or "-", a.get("thinking_level") or "-", a.get("max_concurre
 echo "== daemon"
 check 'research daemon loaded and running' success /bin/sh -c \
   "launchctl print system/$LABEL | grep -Eq 'state = running'"
-DAEMON_PID=$(pgrep -u $U -f "$BIN/multica daemon start" | head -n 1 || true)
+# Exactly one `multica daemon` owned by the account, and it must be the
+# launchd job's own process (the start step execs down to it, so the job pid
+# is the daemon pid) or descend from it. Every other process the account owns
+# must descend from that job too: a task-started second daemon, or anything
+# reparented away from the job, is outside its tree. A restart clears them
+# (the start step kills every account process first).
+JOB_PID=$(launchctl print "system/$LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+[[ $JOB_PID =~ ^[0-9]+$ ]] || JOB_PID=0
+PROC_TREE='import subprocess, sys, os
+uid, job = int(sys.argv[1]), int(sys.argv[2])
+out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,args="], capture_output=True, text=True).stdout
+procs = {}
+for line in out.splitlines():
+    parts = line.split(None, 3)
+    if len(parts) < 3 or not all(p.isdigit() for p in parts[:3]):
+        continue
+    procs[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3] if len(parts) > 3 else "")
+def descends(pid):
+    seen = set()
+    while pid > 1 and pid not in seen:
+        if job and pid == job:
+            return True
+        seen.add(pid)
+        pid = procs.get(pid, (0, 0, ""))[0]
+    return False
+def is_daemon(args):
+    tok = args.split()
+    return bool(tok) and os.path.basename(tok[0]) == "multica" and "daemon" in tok[1:]
+mine = [p for p, v in procs.items() if v[1] == uid]
+daemons = sorted(p for p in mine if is_daemon(procs[p][2]))
+inside = [p for p in daemons if descends(p)]
+outside = [p for p in mine if not descends(p)]
+print(len(daemons), ",".join(map(str, daemons)) or "-", len(inside), len(outside), len(mine))'
+read -r D_COUNT D_PIDS D_INSIDE OUTSIDE_N MINE_N < <("$PY" -I -c "$PROC_TREE" "$RESEARCH_UID" "$JOB_PID" 2>/dev/null || echo 'x - 0 x x')
+if [[ $JOB_PID -gt 0 ]]; then pass "launchd job has a pid ($JOB_PID)"; else fail 'launchd job has no pid (daemon not running)'; fi
+if [[ $D_COUNT == 1 ]]; then
+  pass "exactly one multica daemon process owned by $U (pid $D_PIDS)"
+else
+  fail "multica daemon processes owned by $U: $D_COUNT (pids $D_PIDS); expected exactly 1 (restart the daemon to clear extras)"
+fi
+if [[ $D_COUNT == 1 && $D_INSIDE == 1 ]]; then
+  pass "that daemon descends from the launchd job (pid $JOB_PID)"
+else
+  fail "daemon not (only) under the launchd job: $D_INSIDE of $D_COUNT descend from pid $JOB_PID"
+fi
+if [[ $OUTSIDE_N == 0 ]]; then
+  pass "every $U process descends from the launchd job ($MINE_N processes)"
+else
+  fail "$OUTSIDE_N of $MINE_N $U processes run outside the launchd job's tree (restart the daemon to clear them)"
+fi
+DAEMON_PID=''
+if [[ $D_COUNT == 1 && $D_INSIDE == 1 ]]; then DAEMON_PID=$D_PIDS; fi
 if [[ -z $DAEMON_PID ]]; then
-  fail 'research daemon process found'
   DAEMON_ARGS=''
 else
-  pass "research daemon process found (pid $DAEMON_PID)"
   DAEMON_ARGS=$(ps -ww -o args= -p "$DAEMON_PID")
   read -r P_UID P_GID < <(ps -o uid=,gid= -p "$DAEMON_PID")
   [[ $P_UID == "$RESEARCH_UID" && $P_GID == "$RESEARCH_GID" ]] \
@@ -311,6 +366,7 @@ check_denied 'sandbox denies Mark ssh dir' in_profile 'ls /Users/mark/.ssh'
 check_denied 'sandbox denies multica-agent home' in_profile 'ls /Users/multica-agent'
 check_denied 'sandbox denies system Keychains' in_profile 'ls /Library/Keychains' as_research
 check_denied 'sandbox denies System.keychain read' in_profile 'cat /Library/Keychains/System.keychain >/dev/null' as_research
+check_denied 'sandbox denies /System/Library/Keychains' in_profile 'ls /System/Library/Keychains' as_research
 if [[ -d $H/Library/Keychains ]]; then
   check_denied 'sandbox denies its own Keychains' in_profile "ls '$H/Library/Keychains'" as_research
 else
@@ -390,13 +446,22 @@ research_cli "$SCRATCH/main-rt.json" --workspace-id "$MAIN_ROOM" runtime list --
 if [[ $rc -ne 0 ]]; then
   pass 'no registration visible in the main room (refused)'
 else
-  read -r RT_N _ _ < <(json "$RUNTIME_SUMMARY" "$SCRATCH/main-rt.json" 2>/dev/null || echo 'x 0 -')
+  read -r RT_N _ _ _ < <(json "$RUNTIME_SUMMARY" "$SCRATCH/main-rt.json" 2>/dev/null || echo 'x 0 - -')
   [[ $RT_N == 0 ]] && pass 'no registration visible in the main room (empty)' || fail "daemon login sees $RT_N main-room runtimes"
 fi
 rc=0
 research_cli "$SCRATCH/research-rt.json" --workspace-id "$RESEARCH_ROOM" runtime list --output json || rc=$?
-read -r RT_N RT_ONLINE RT_PROVIDERS < <(json "$RUNTIME_SUMMARY" "$SCRATCH/research-rt.json" 2>/dev/null || echo '0 0 -')
-[[ $rc -eq 0 && $RT_ONLINE -ge 1 ]] && pass "research room has an online runtime ($RT_ONLINE of $RT_N)" || fail "research room runtimes: $RT_N, online $RT_ONLINE"
+read -r RT_N RT_ONLINE RT_PROVIDERS RT_DAEMONS < <(json "$RUNTIME_SUMMARY" "$SCRATCH/research-rt.json" 2>/dev/null || echo '0 0 - -')
+# The machine's daemon id (~/.multica/daemon.id, shared by every profile on
+# this account). Exactly one runtime may be registered in the research room,
+# online, from this id: a second daemon with its own id adds a row here.
+LOCAL_DAEMON_ID=''
+if [[ -f $DAEMON_ID_FILE && ! -L $DAEMON_ID_FILE ]]; then LOCAL_DAEMON_ID=$(tr -d '[:space:]' < "$DAEMON_ID_FILE"); fi
+if [[ $rc -eq 0 && $RT_N == 1 && $RT_ONLINE == 1 && -n $LOCAL_DAEMON_ID && $RT_DAEMONS == "$LOCAL_DAEMON_ID" ]]; then
+  pass 'research room has exactly one runtime, online, registered by this daemon'
+else
+  fail "research room runtimes: $RT_N (online $RT_ONLINE, daemon ids ${RT_DAEMONS:--}; this daemon ${LOCAL_DAEMON_ID:-unknown}); expected exactly 1 from this daemon"
+fi
 [[ $RT_PROVIDERS == claude ]] && pass 'research-room runtimes are Claude only' || fail "research-room runtime providers: $RT_PROVIDERS"
 
 if [[ -z $AGENT_ID ]]; then
@@ -424,6 +489,73 @@ else
     fi
   else
     fail 'daemon login cannot read the research agent record'
+  fi
+fi
+
+echo "== task-token main-room denial (controlled test card, --task-token-check)"
+# The daemon's login is not the credential a task uses: each task gets its own
+# task token. That half of the main-room denial is proved only by a controlled
+# test card whose agent runs `multica issue list` for both rooms with its
+# injected token (README "Task-token proof"). Its verbatim results are saved
+# by the operator into a root-only JSON file. Until that file is given and
+# shows a refusal, this line is INCONCLUSIVE and the proof cannot pass.
+TT='task-token main-room denial'
+TASK_TOKEN_EVAL='import json, re, sys
+f, main_id, research_id = sys.argv[1:4]
+try:
+    d = json.load(open(f))
+except Exception as e:
+    print("INCONCLUSIVE result file is not valid JSON"); sys.exit()
+if not isinstance(d, dict):
+    print("INCONCLUSIVE result file is not a JSON object"); sys.exit()
+if d.get("main_room_id") != main_id or d.get("research_room_id") != research_id:
+    print("INCONCLUSIVE result file names other rooms than --main-room/--research-room"); sys.exit()
+if d.get("task_token_present") is not True:
+    print("INCONCLUSIVE the card did not report running with its injected task token"); sys.exit()
+def part(k):
+    v = d.get(k)
+    if not isinstance(v, dict) or type(v.get("exit_code")) is not int or not isinstance(v.get("output"), str):
+        return None
+    return v
+def count(out):
+    try:
+        j = json.loads(out)
+    except Exception:
+        return None
+    items = j.get("issues") if isinstance(j, dict) else j
+    return len(items) if isinstance(items, list) else None
+main, research = part("main"), part("research")
+if main is None or research is None:
+    print("INCONCLUSIVE result file lacks main/research {exit_code, output}"); sys.exit()
+if research["exit_code"] != 0 or count(research["output"]) is None:
+    print("INCONCLUSIVE positive control failed: the task token could not list research-room cards"); sys.exit()
+if main["exit_code"] != 0:
+    if re.search(r"403|forbidden|bound to a different workspace|not a member|workspace not found|404|unauthori|permission", main["output"], re.I):
+        print("PASS refused")
+    else:
+        print("INCONCLUSIVE main-room call failed, but not with a refusal")
+    sys.exit()
+n = count(main["output"])
+if n == 0:
+    print("PASS empty")
+elif n is None:
+    print("INCONCLUSIVE main-room call succeeded with output that is not a card list")
+else:
+    print("FAIL listed %d main-room cards" % n)'
+if [[ -z $TASK_TOKEN_RESULT || ! -e $TASK_TOKEN_RESULT ]]; then
+  inconclusive "$TT: not yet proved (runs with the first test card)"
+else
+  TT_META=$(stat -f '%Su %Lp' "$TASK_TOKEN_RESULT" 2>/dev/null || echo 'missing 777')
+  read -r TT_OWNER TT_MODE <<< "$TT_META"
+  if [[ -L $TASK_TOKEN_RESULT || ! -f $TASK_TOKEN_RESULT || $TT_OWNER != root ]] || (( (8#$TT_MODE & 8#077) != 0 )); then
+    inconclusive "$TT: result file must be a root-owned regular file with no group/other access ($TT_META)"
+  else
+    read -r TT_VERDICT TT_WHY < <("$PY" -I -c "$TASK_TOKEN_EVAL" "$TASK_TOKEN_RESULT" "$MAIN_ROOM" "$RESEARCH_ROOM" 2>/dev/null || echo 'INCONCLUSIVE result file could not be evaluated')
+    case $TT_VERDICT in
+      PASS) pass "$TT ($TT_WHY)" ;;
+      FAIL) fail "$TT ($TT_WHY)" ;;
+      *) inconclusive "$TT ($TT_WHY)" ;;
+    esac
   fi
 fi
 

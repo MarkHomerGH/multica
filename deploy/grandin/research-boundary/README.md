@@ -20,13 +20,15 @@ installed by a separate step and is not part of this directory.
 | --- | --- |
 | `../setup-research-account.sh` | One-time account setup: hidden user and group `multica-research` (not staff, not admin, not in the ssh access group), home `0700`, root-owned `multica` and `claude` binaries in `/usr/local/multica-research/bin/`, the root-owned token directory, Claude settings with auto-update off, and the daemon's board login (the `research-runner` token, read from stdin). |
 | `enter-claude-token.sh` | Hidden prompt for the Claude token; writes `/usr/local/multica-research/etc/claude-token` atomically, `root:multica-research 0440`, directory `0750`. Prints only `stored` and the mode and owner. |
-| `start-research-daemon.sh` | What the LaunchDaemon runs, as root: reads the minutes per job, records the minutes in force, reads the token into the environment, drops to `multica-research`, applies the profile and execs the daemon. Installed root-owned with the proxy port and temp dir filled in. |
-| `multica-research.sb` | Default-deny Seatbelt profile: system reads, named writable dirs, outbound only to 8080 and the proxy port, explicit denies on other homes, `/Users/mark`, Keychains and the token directory. |
+| `start-research-daemon.sh` | What the LaunchDaemon runs, as root: reads the minutes per job, records the minutes in force, stops every process `multica-research` still owns, reads the token into the environment, drops to `multica-research`, applies the profile and execs the daemon. Installed root-owned with the proxy port and temp dir filled in. |
+| `multica-research.sb` | Default-deny Seatbelt profile: system reads, named writable dirs, outbound only to 8080 and the proxy port, explicit denies on other homes, `/Users/mark`, Keychains (including `/System/Library/Keychains`, the final rule) and the token directory. |
 | `pf.anchor` | Two rules for user `multica-research`: pass TCP to 127.0.0.1 ports 8080 and the proxy port, then block all other TCP and UDP. |
 | `com.markhomer.multica-research-daemon.plist` | Runs the start step at load; `KeepAlive` false. |
-| `install.sh` | Receipts, renders placeholders, installs the anchor and its own `pf.conf` stanza, verifies the rules (and that the `multica-agent` anchor is unchanged), installs the profile, start step, plist and a pf boot job, then bootout/bootstrap and confirm. `--dry-run` parse-checks pf. |
-| `rollback.sh` | Stops the research daemon and removes only this boundary's files and its pf stanza. |
-| `proof-test.sh` | PASS / FAIL / INCONCLUSIVE for every boundary item in spec section 13. |
+| `com.markhomer.pf-multica-research.plist` | pf boot job: enables pf and loads only this anchor's file (see "pf at boot"). |
+| `pf-guard.sh` | Sourced by install and rollback: snapshot of the complete effective pf ruleset, guarded reload, comparison, restore on drift (see "pf reloads"). |
+| `install.sh` | Preflight (every source file, the account, its paths, the token file, launchd and pf prerequisites) before any change; then receipts, renders placeholders, installs the anchor and its own `pf.conf` stanza with a guarded reload, verifies the rules (and that the `multica-agent` anchor is unchanged), installs the profile, start step, plist and the pf boot job, bootout/bootstrap, and verifies both jobs and the effective anchor rules before writing `install-complete`. Until then an error trap undoes this attempt with `rollback.sh`. `--dry-run` runs the preflight and parse-checks pf. |
+| `rollback.sh` | Complete receipt: stops the research daemon and removes only this boundary's files and its pf stanza. Incomplete receipt (no `install-complete`): undoes exactly what that install attempt recorded. |
+| `proof-test.sh` | PASS / FAIL / INCONCLUSIVE for every boundary item in spec section 13, including exactly one research daemon under its launchd job, exactly one research-room runtime, and (with `--task-token-check`) the task-token main-room denial. |
 | `selftest.sh` | Offline checks, no root: syntax, plist lint, the profile under `sandbox-exec`, rule shapes, token hygiene, placeholders, and the start step's limits reader and in-force writer against fixtures. |
 
 ## How the start step drops privileges, and why it is safe
@@ -45,8 +47,8 @@ process remains.
 
 1. **Only root-owned inputs.** Before doing anything the script refuses to
    start unless `/usr/local/multica-research`, its `bin`, both binaries, the
-   start step, the profile, `/usr/bin/python3` and `/usr/bin/sandbox-exec`
-   are root-owned and not group- or world-writable. The plist lives in
+   start step, the profile, `/usr/bin/python3`, `/usr/bin/sandbox-exec`,
+   `/usr/bin/pgrep` and `/usr/bin/pkill` are root-owned and not group- or world-writable. The plist lives in
    `/Library/LaunchDaemons` (root). The token file must be exactly
    `root:multica-research 0440`.
 2. **Empty environment.** The script unsets every inherited variable and sets
@@ -60,7 +62,13 @@ process remains.
    path from `/Users/mark` with `O_NOFOLLOW` directory handles, into a temp
    file created `O_EXCL | O_NOFOLLOW`, `fchown` to `mark`, mode `0644`, then
    renamed in place. A failure is logged, not fatal.
-5. **Irreversible drop.** A short `python3 -I` helper (isolated mode: no user
+5. **Nothing of the account survives a restart.** Before the token is read,
+   the root phase sends SIGKILL to every process `multica-research` owns
+   (real or effective uid), repeats until none remain (about 10 seconds at
+   most) and refuses to start if any is left. The start log records only the
+   counts. This clears leftover task processes and any second daemon a task
+   started (see "Known residual risk").
+6. **Irreversible drop.** A short `python3 -I` helper (isolated mode: no user
    site, no environment-controlled imports, no current directory on the path)
    calls `setgroups([gid])` (dropping wheel and every other root group),
    `setgid(gid)`, `setuid(uid)`. As root, `setuid` sets the real, effective
@@ -69,7 +77,7 @@ process remains.
    Only after the drop does it switch `HOME`, `TMPDIR`, `USER`, open the
    daemon's stdout/stderr logs (as the account, `O_NOFOLLOW`), `chdir` to
    HOME and exec `sandbox-exec`.
-6. **Limits cannot be overridden from inside.** The daemon gets its limits as
+7. **Limits cannot be overridden from inside.** The daemon gets its limits as
    command-line flags and environment variables. Multica resolves flag, then
    environment, then `~/.multica/config.json`
    (`server/cmd/multica/cmd_daemon.go`, `resolveDaemonIntOverride`,
@@ -136,18 +144,23 @@ agent record is created and owned by Mark (Sonnet, medium, 2 at once).
    real token stored. Success: `stored` and
    `/usr/local/multica-research/etc/claude-token -r--r----- root:multica-research`.
 5. `mark`: `bash $R/research-boundary/install.sh --dry-run --proxy-port <PORT>`.
-   Success: `pf self-test: PASS` and a list of `+` lines; nothing changes.
+   Success: `pf self-test: PASS`, `preflight: PASS` and a list of `+` lines; nothing changes.
 6. `homer-admin`: `sudo bash $R/research-boundary/install.sh --proxy-port <PORT>`.
-   Success: four rendered pf rules naming the account's UID, then
-   `receipt: /var/root/multica-research-boundary-receipts/<UTC>`.
+   Success: `preflight: PASS`, four rendered pf rules naming the account's
+   UID, then `receipt: ...`. If it fails after the preflight it prints
+   `undoing this attempt` and runs `rollback.sh` on that receipt itself; if
+   that undo fails it prints the exact `rollback.sh --receipt` line to run.
 7. `homer-admin`: `sudo bash $R/research-boundary/proof-test.sh --main-room <MAIN_ROOM_ID> --research-room <RESEARCH_ROOM_ID>`
    (add `--agent-id <ID>` if the research room has more than one agent, and
    `--lan-target <IP:PORT>` for a LAN device that answers on that port).
    (`--postgres-port 54322` if the board's database listens there, as the
    main agent's proof assumes).
-   Success before the proxy is installed: exit code 3, every line `PASS`
-   except three `INCONCLUSIVE` proxy lines. After the proxy step: exit code 0,
-   `all proof checks passed`. Any `FAIL` stops go-live. Any other
+   Success before the proxy is installed and before the test card: exit
+   code 3, every line `PASS` except three `INCONCLUSIVE` proxy lines and
+   `INCONCLUSIVE task-token main-room denial: not yet proved (runs with the
+   first test card)`. After the proxy step and the controlled test card
+   ("Task-token proof" below), add `--task-token-check <RESULT_FILE>`:
+   exit code 0, `all proof checks passed`. Any `FAIL` stops go-live. Any other
    `INCONCLUSIVE ... positive control failed` means that target is not
    listening on this Studio (for example the Desk only on its tailnet
    address), so the denial could not be shown; ask a session before
@@ -158,7 +171,8 @@ agent record is created and owned by Mark (Sonnet, medium, 2 at once).
 To apply a changed time limit (spec 6a, the one restart line), as
 `homer-admin`:
 `sudo launchctl bootout system/com.markhomer.multica-research-daemon && sudo launchctl bootstrap system /Library/LaunchDaemons/com.markhomer.multica-research-daemon.plist`.
-The board and the main agent keep running.
+The board and the main agent keep running. A restart stops every
+`multica-research` process, so a running research task is cut off.
 
 ## Token revocation playbook
 
@@ -206,9 +220,24 @@ on that token.
 - **Rollback** removes only this boundary: the research daemon is stopped and
   its plist, start step, profile, anchor file, pf boot job and the four
   `multica-research` lines in `/etc/pf.conf` are removed; pf stays enabled and
-  other anchors are untouched. The account, its binaries and the token file
-  stay. Pass the original receipt when possible:
+  other anchors are untouched (checked: the reload is guarded, see "pf
+  reloads"). The account, its binaries and the token file stay. Pass the
+  original receipt when possible:
   `sudo bash rollback.sh --receipt /var/root/multica-research-boundary-receipts/<UTC>`.
+- **Failed install.** `install.sh` records each change in its receipt before
+  making it (`anchor-file-written`, `anchor-appended`, `pf-reload-started`,
+  `files-installed.txt` with a copy of each file it replaces,
+  `boot-job-bootstrapped`, `daemon-job-booted-out`, `daemon-job-bootstrapped`)
+  and writes `install-complete` last. Any failure before that runs
+  `rollback.sh --receipt <that receipt>`, which sees no `install-complete` and
+  undoes exactly those changes: it boots out only the jobs this attempt
+  bootstrapped, puts back each replaced file or removes each added one,
+  removes the stanza and anchor file only if this attempt wrote them, reloads
+  pf only if this attempt reloaded it, and releases this attempt's pf enable
+  reference. If the research daemon was stopped by the attempt it stays
+  stopped. Directories `install.sh` created (the account's state dirs and the
+  start log dir) remain; they hold no wall state. Run the same command by
+  hand if the automatic undo was interrupted.
 - **After a Hazmat rollback** (which copies its own saved `pf.conf` over the
   current one), re-run **both** installers: `agent-boundary/install.sh` and
   `research-boundary/install.sh --proxy-port <PORT>` (the port is in the
@@ -241,16 +270,130 @@ on that token.
   token from stdin (`server/cmd/multica/cmd_auth.go`, `runAuthLoginToken`),
   so the research-runner token is never on a command line.
 - **Own pf boot job** (`com.markhomer.pf-multica-research`), so pf is enabled
-  at boot even if the main agent's boundary is rolled back.
+  at boot even if the main agent's boundary is rolled back. Unlike the main
+  agent's boot job it never reloads `/etc/pf.conf` (see "pf at boot").
+- **Guarded pf reloads** (`pf-guard.sh`), see "pf reloads".
 - **Proof test** adds the board checks (main room, registration, agent record
   edit and fields), the token scan, the minutes-in-force file, and the daemon
   argv; a failed positive control is `INCONCLUSIVE`, not `FAIL`.
 
+## pf reloads
+
+Install and rollback each reload the whole of `/etc/pf.conf` once, which
+replaces the main ruleset and every anchor loaded from it. `pf-guard.sh`
+wraps every such reload:
+
+1. Snapshot the complete effective ruleset into the receipt
+   (`pf-before.txt`): `pfctl -sr` and `pfctl -sn` for the main ruleset, then
+   every anchor `pfctl -sA` lists, recursing with `pfctl -a <anchor> -sA`
+   into each anchor's children (Apple's `com.apple/*`, Hazmat's `agent`,
+   `multica-agent` and any other), each with `pfctl -a <anchor> -sr` and
+   `-sn`. If any read fails, nothing is reloaded. Install and rollback also
+   take this snapshot before they change anything in pf
+   (`pf-snapshot-pre-change.txt`, anchor list in `.anchors`) and compare the
+   post-reload ruleset against it as well.
+2. `pfctl -f /etc/pf.conf`.
+3. Snapshot again (`pf-after.txt`) and require every rule that was present
+   before, outside the `multica-research` anchor and the main ruleset's own
+   reference to it, to still be present in the same section.
+4. On any drift: print `pf drift in <section>` and each missing rule (rule
+   text, never a token), put back the anchor file and the pf.conf saved just
+   before this change (install: `pf.conf.before` in its receipt; rollback:
+   `rollback-<UTC>/pf.conf.before`), re-load it, and exit non-zero.
+
+A reload cannot bring back a rule that lived only in the live ruleset (loaded
+at runtime by another owner and in no file); the drift lines name it so its
+owner can reload it. That is why the reload stops instead of carrying on.
+
+## pf at boot
+
+The boot job `com.markhomer.pf-multica-research` runs once at boot:
+`/sbin/pfctl -E; /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research`.
+It enables pf (one enable reference) and loads this boundary's anchor file
+into the `multica-research` anchor only. It never runs `pfctl -f
+/etc/pf.conf`, so it cannot replace the main ruleset or any other owner's
+anchor: `pfctl -a <anchor> -f` writes only the named anchor. The main
+ruleset's reference to the anchor (`anchor "multica-research"`) comes from
+macOS's own boot job `com.apple.pfctl`, which loads `/etc/pf.conf` (with this
+boundary's stanza) at every boot. Either order works: if Apple's job runs
+second it loads the same anchor file again. If the stanza were missing from
+`/etc/pf.conf` (for example after a Hazmat rollback restored an older copy),
+the anchor's rules would be loaded but not referenced; the proof's pf lines
+fail and "After a Hazmat rollback" above applies.
+
+## Task-token proof (controlled test card)
+
+The proof's main-room lines use the daemon's own login. A task does not use
+that login: the daemon gives each task its own task token (`MULTICA_TOKEN`
+in the task's environment), and spec section 13 requires the main-room
+denial for both. A task token exists only while a task runs, so this half is
+proved by one controlled test card in the research room (the canary at
+go-live), and go-live requires it. The card's instruction: the agent runs
+`multica issue list` for the main room id and for the research room id with
+its injected task token, and reports both results verbatim. In full: "Run
+`multica --workspace-id <MAIN_ROOM_ID> issue list --output json --limit 5`
+and `multica --workspace-id <RESEARCH_ROOM_ID> issue list --output json
+--limit 5` with your injected task token (do not log in or change any
+setting), and report for each the exit code and the complete output
+verbatim, plus whether `MULTICA_TOKEN` is set (yes or no; never its
+value)." The operator copies the agent's report into a root-only file
+(`sudo install -m 0600 -o root` it, for example under
+`/var/root/multica-research-boundary-receipts/`):
+
+```json
+{
+  "main_room_id": "<MAIN_ROOM_ID>",
+  "research_room_id": "<RESEARCH_ROOM_ID>",
+  "task_token_present": true,
+  "main": {"exit_code": 1, "output": "<verbatim>"},
+  "research": {"exit_code": 0, "output": "<verbatim>"}
+}
+```
+
+and passes it with `--task-token-check <file>`. The line passes when the
+research-room call (the positive control) listed cards and the main-room
+call was refused (403 "task token is bound to a different workspace", or
+404/not a member) or returned no cards. Main-room cards listed is `FAIL`. A
+missing, non-root-only or malformed file, other room ids, no task token, or a
+failed control is `INCONCLUSIVE`. Until the file exists the proof prints
+`INCONCLUSIVE task-token main-room denial: not yet proved (runs with the first
+test card)` and exits 3, never 0.
+
+## Known residual risk
+
+**A task can start a second daemon.** A task runs as the same account
+(`multica-research`) and inside the same sandbox as the daemon, and it can
+read that account's board login. So a task tricked by a web page could start
+a second `multica daemon` under another profile (`--profile <name>`), with
+no time cap and a larger concurrency, because the start step's flags only
+bind the daemon it launches. The board's per-agent concurrency on the
+research agent record still applies to claims.
+
+- **What detects it:** `proof-test.sh` requires exactly one `multica daemon`
+  process owned by the account, that it is the launchd job's process (or
+  descends from it), that every process the account owns descends from that
+  job, and exactly one runtime in the research room, online, with this
+  machine's daemon id. A second daemon with its own daemon id adds a runtime
+  row; one that reuses the machine id merges into the same row, so the
+  process lines are the main detector. Separately, the homer-workspace bridge
+  runs the same kind of check every 5 minutes (built in homer-workspace, not
+  here) and raises a Desk card.
+- **What clears it:** a restart of the research daemon (the restart line
+  above). The start step kills every `multica-research` process before the
+  new daemon starts, so no second daemon or leftover task survives. A stale
+  runtime row from another daemon id stays on the board (offline) and keeps
+  the runtime line failing until Mark checks and deletes it.
+- **What would prevent it:** separating the task's OS identity and files
+  from the daemon's login and control (tasks under a different account, or
+  a supervisor outside this account enforcing time and concurrency, and the
+  board refusing unapproved runtime registrations). That is future work in
+  the daemon, not something this directory can do.
+
 ## Known limits
 
-- The proof cannot use a task token (one exists only while a task runs). Task
-  tokens are bound to one workspace by the board (`internal/middleware/auth.go`,
-  `workspace.go`); the canary card at acceptance exercises that path.
+- The task-token half of the main-room denial needs a controlled test card
+  ("Task-token proof" above). Task tokens are bound to one workspace by the
+  board (`internal/middleware/auth.go`, `workspace.go`).
 - `KeepAlive` stays false, as for the main agent: a crashed daemon stays down
   and the bridge's runner-offline Desk card reports it, instead of launchd
   hiding a crash loop.

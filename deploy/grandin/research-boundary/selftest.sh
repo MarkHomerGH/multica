@@ -22,13 +22,14 @@ WORK=$(cd "$WORK" && pwd -P)
 trap 'rm -rf "$WORK"' EXIT
 
 SCRIPTS=(
-  "$HERE/install.sh" "$HERE/rollback.sh" "$HERE/proof-test.sh"
+  "$HERE/install.sh" "$HERE/rollback.sh" "$HERE/proof-test.sh" "$HERE/pf-guard.sh"
   "$HERE/start-research-daemon.sh" "$HERE/enter-claude-token.sh" "$HERE/selftest.sh"
   "$GRANDIN/setup-research-account.sh"
 )
 PROFILE_SRC=$HERE/multica-research.sb
 ANCHOR_SRC=$HERE/pf.anchor
 PLIST_SRC=$HERE/com.markhomer.multica-research-daemon.plist
+BOOT_PLIST_SRC=$HERE/com.markhomer.pf-multica-research.plist
 START_SRC=$HERE/start-research-daemon.sh
 PORT=18999
 # Every script except this one (its own greps name the patterns they look for).
@@ -44,6 +45,9 @@ expect 'plist runs the start step' test "$(plist_get ProgramArguments:1)" = /usr
 expect 'plist KeepAlive false' test "$(plist_get KeepAlive)" = false
 expect_not 'plist has no UserName (root start step drops privileges itself)' plist_get UserName
 expect_not 'plist carries no environment (single source: the start step)' plist_get EnvironmentVariables
+expect 'plutil -lint pf boot plist' plutil -lint "$BOOT_PLIST_SRC"
+boot_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$BOOT_PLIST_SRC" 2>/dev/null; }
+expect 'pf boot plist label' test "$(boot_get Label)" = com.markhomer.pf-multica-research
 if command -v shellcheck >/dev/null 2>&1; then
   expect 'shellcheck -S error' shellcheck -S error "${SCRIPTS[@]}"
 else
@@ -86,6 +90,8 @@ expect 'profile denies /Users/mark' grep -Fxq '(deny file-read* file-write* (sub
 expect 'profile denies /Library/Keychains' grep -Fxq '(deny file-read* file-write* (subpath "/Library/Keychains"))' "$PROFILE_SRC"
 expect 'profile denies its own Keychains' grep -Fxq '(deny file-read* file-write* (subpath (string-append (param "HOME") "/Library/Keychains")))' "$PROFILE_SRC"
 expect 'profile denies other users homes' grep -Fxq '(deny file-read* file-write* (require-all (regex #"^/Users/[^/]+") (require-not (subpath (param "HOME")))))' "$PROFILE_SRC"
+expect 'profile denies /System/Library/Keychains' grep -Fxq '(deny file-read* file-write* (subpath "/System/Library/Keychains"))' "$PROFILE_SRC"
+expect 'the /System/Library/Keychains deny is the final rule' test "$(grep -E '^\(' "$PROFILE_SRC" | tail -n 1)" = '(deny file-read* file-write* (subpath "/System/Library/Keychains"))'
 expect 'profile denies the token dir' grep -Fxq '(deny file-read* file-write* (subpath "/usr/local/multica-research/etc"))' "$PROFILE_SRC"
 OUTBOUND=$(grep -E '^\(allow network-outbound' "$PROFILE_SRC" | sort | tr '\n' '|')
 expect 'profile allows outbound only to 8080 and the proxy port' test "$OUTBOUND" = \
@@ -107,6 +113,12 @@ if [[ $rc -eq 0 ]]; then
   ok 'profile compiles and runs /usr/bin/true'
   expect_not 'profile denies listing /Users/mark' "${SBX[@]}" /bin/ls /Users/mark
   expect_not 'profile denies reading /Library/Keychains' "${SBX[@]}" /bin/ls /Library/Keychains
+  if /bin/ls /System/Library/Keychains >/dev/null 2>&1; then
+    expect_not 'profile denies listing /System/Library/Keychains (readable outside)' "${SBX[@]}" /bin/ls /System/Library/Keychains
+    expect 'profile still reads the rest of /System/Library' "${SBX[@]}" /bin/ls /System/Library/Frameworks
+  else
+    echo 'SKIP /System/Library/Keychains probe (not readable outside the sandbox here)'
+  fi
   expect_not 'profile denies listing /Users' "${SBX[@]}" /bin/ls /Users
   expect_not 'profile denies writing the home root' "${SBX[@]}" /usr/bin/touch "$WORK/home/x"
   expect 'profile permits writing the workroot' "${SBX[@]}" /usr/bin/touch "$WORK/home/multica_workspaces/x"
@@ -207,6 +219,252 @@ mkdir -p "$B2/.local/state" "$WORK/elsewhere"
 ln -s "$WORK/elsewhere" "$B2/.local/state/multica-ops"
 expect_not 'writer refuses a symlinked directory' "$PY" -I -c "$IN_FORCE_PY" "$B2" "$REL" "$ME" 33
 expect_not 'nothing written through the symlink' test -e "$WORK/elsewhere/research-minutes-in-force.json"
+
+line_of() { grep -nF -- "$1" "$2" | head -n 1 | cut -d: -f1; }
+last_line_of() { grep -nF -- "$1" "$2" | tail -n 1 | cut -d: -f1; }
+before() { local a b; a=$(line_of "$1" "$3"); b=$(line_of "$2" "$3"); [[ -n $a && -n $b && $a -lt $b ]]; }
+
+echo "== fix 1: no leftover or second daemon survives a restart"
+expect 'start step SIGKILLs every account process (effective uid)' grep -Fq '/usr/bin/pkill -KILL -u "$U"' "$START_SRC"
+expect 'start step SIGKILLs every account process (real uid)' grep -Fq '/usr/bin/pkill -KILL -U "$U"' "$START_SRC"
+expect 'kill runs before the token is read' before '/usr/bin/pkill -KILL -u "$U"' 'IFS= read -r CLAUDE_CODE_OAUTH_TOKEN' "$START_SRC"
+expect 'kill runs before the daemon exec' before '/usr/bin/pkill -KILL -u "$U"' 'exec "$PY" -I -c "$DROP_PY"' "$START_SRC"
+expect 'kill wait is bounded' grep -Fq 'for ((i = 0; i < 20; i++)); do' "$START_SRC"
+expect 'start step refuses to start if any account process survives' grep -Fq '[[ $LEFT -eq 0 ]] || die' "$START_SRC"
+KILL_LOG=$(grep -n 'log "leftover' "$START_SRC" || true)
+expect 'kill logs counts only' test "$(sed -E 's/\$(FOUND|LEFT|U)//g' <<< "$KILL_LOG" | grep -c '\$')" -eq 0
+expect 'pgrep and pkill are in the root-only check' grep -Fq '/usr/bin/sandbox-exec /usr/bin/pgrep /usr/bin/pkill; do' "$START_SRC"
+PROOF=$HERE/proof-test.sh
+expect 'proof reads the launchd job pid' grep -Fq 'launchctl print "system/$LABEL"' "$PROOF"
+expect 'proof requires exactly one multica daemon process' grep -Fq 'if [[ $D_COUNT == 1 ]]; then' "$PROOF"
+expect 'proof requires the daemon to descend from the launchd job' grep -Fq 'if [[ $D_COUNT == 1 && $D_INSIDE == 1 ]]; then' "$PROOF"
+expect 'proof requires every account process under the launchd job' grep -Fq 'if [[ $OUTSIDE_N == 0 ]]; then' "$PROOF"
+expect 'proof requires exactly one research-room runtime from this daemon' grep -Fq '$RT_N == 1 && $RT_ONLINE == 1 && -n $LOCAL_DAEMON_ID && $RT_DAEMONS == "$LOCAL_DAEMON_ID"' "$PROOF"
+expect 'proof no longer accepts one-or-more runtimes' test "$(grep -c 'RT_ONLINE -ge 1' "$PROOF")" -eq 0
+extract_sq() { awk -v n="$1" 'index($0, n "=\x27") == 1 { on = 1; sub("^" n "=\x27", "") } on { if ($0 ~ /\x27$/) { sub(/\x27$/, ""); print; exit } print }' "$2"; }
+PROC_TREE=$(extract_sq PROC_TREE "$PROOF")
+expect 'proof process-tree helper extracted and compiles' "$PY" -I -c 'import sys; assert sys.argv[1]; compile(sys.argv[1], "tree", "exec")' "$PROC_TREE"
+RUNTIME_SUMMARY=$(extract_sq RUNTIME_SUMMARY "$PROOF")
+printf '%s' '{"runtimes": [{"provider": "claude", "status": "online", "daemon_id": "d-1"}]}' > "$WORK/rt1.json"
+printf '%s' '[{"provider": "claude", "status": "online", "daemon_id": "d-1"}, {"provider": "claude", "status": "offline", "daemon_id": "d-2"}]' > "$WORK/rt2.json"
+expect 'runtime summary: one runtime' test "$("$PY" -I -c "$RUNTIME_SUMMARY" "$WORK/rt1.json")" = '1 1 claude d-1'
+expect 'runtime summary: a second daemon id shows' test "$("$PY" -I -c "$RUNTIME_SUMMARY" "$WORK/rt2.json")" = '2 1 claude d-1,d-2'
+README=$HERE/README.md
+expect 'README has a Known residual risk section' grep -Fxq '## Known residual risk' "$README"
+RESIDUAL=$(sed -n '/^## Known residual risk$/,/^## /p' "$README")
+for want in 'second daemon' 'another profile' 'proof-test.sh' 'every 5 minutes' 'restart' 'future work'; do
+  expect "residual risk names: $want" grep -Fqi -- "$want" <<< "$RESIDUAL"
+done
+
+echo "== fix 2: guarded pf reloads"
+# (say lines only print the plan; they run nothing)
+expect_not 'install.sh and rollback.sh never reload pf.conf directly' /bin/sh -c \
+  "grep -nE 'pfctl[[:space:]]+(-E[[:space:]]+)?-f[[:space:]]' '$HERE/install.sh' '$HERE/rollback.sh' | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*say \"' | grep -q ."
+expect 'install.sh reloads through pf_guarded_reload' grep -Fq 'pf_guarded_reload "$RECEIPT" install_pf_restore' "$HERE/install.sh"
+expect 'rollback.sh reloads through pf_guarded_reload' grep -Fq 'pf_guarded_reload "$RB" rollback_pf_restore' "$HERE/rollback.sh"
+expect 'install restores the saved pre-change pf.conf on drift' grep -Fq 'pf_reload_saved "$RECEIPT/pf.conf.before"' "$HERE/install.sh"
+expect 'rollback restores its saved pre-change pf.conf on drift' grep -Fq 'pf_reload_saved "$RB/pf.conf.before"' "$HERE/rollback.sh"
+expect 'rollback removes the anchor file only after the guarded reload' before '  guarded_reload' '  run rm -f "$ANCHOR_FILE"' "$HERE/rollback.sh"
+expect 'snapshot lists top-level anchors with pfctl -sA' grep -Fq -- '"$PF_GUARD_PFCTL" -sA' "$HERE/pf-guard.sh"
+expect 'snapshot recurses into each anchor with pfctl -a <anchor> -sA' grep -Fq -- '"$PF_GUARD_PFCTL" -a "$parent" -sA' "$HERE/pf-guard.sh"
+expect 'snapshot reads every anchor own rules' grep -Fq -- '"$PF_GUARD_PFCTL" -a "$anchor" -sr' "$HERE/pf-guard.sh"
+expect 'install.sh snapshots every ruleset and anchor to the receipt' grep -Fq 'pf_snapshot "$RECEIPT/pf-snapshot-pre-change.txt"' "$HERE/install.sh"
+expect 'install.sh snapshot comes before any pf change' before 'pf_snapshot "$RECEIPT/pf-snapshot-pre-change.txt"' 'run cp /etc/pf.conf "$PF_BACKUP"' "$HERE/install.sh"
+expect 'install.sh snapshot comes before install-started' before 'pf_snapshot "$RECEIPT/pf-snapshot-pre-change.txt"' 'mark install-started' "$HERE/install.sh"
+expect 'install.sh compares the reload against its pre-change snapshot' grep -Fq 'pf_compare "$RECEIPT/pf-snapshot-pre-change.txt" "$RECEIPT/pf-after.txt"' "$HERE/install.sh"
+expect 'rollback.sh snapshots every ruleset and anchor before changing pf.conf' grep -Fq 'pf_snapshot "$RB/pf-snapshot-pre-change.txt"' "$HERE/rollback.sh"
+expect 'rollback.sh snapshot comes before stanza removal' before '  save_pf_state' '  remove_stanza' "$HERE/rollback.sh"
+expect 'rollback.sh compares the reload against its pre-change snapshot' grep -Fq 'pf_compare "$RB/pf-snapshot-pre-change.txt" "$RB/pf-after.txt"' "$HERE/rollback.sh"
+expect 'snapshot is taken before the reload' before 'pf_snapshot "$dir/pf-before.txt"' '"$PF_GUARD_PFCTL" -f /etc/pf.conf; then' "$HERE/pf-guard.sh"
+BOOT_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$BOOT_PLIST_SRC" 2>/dev/null)
+expect_not 'pf boot job never reloads /etc/pf.conf' grep -Fq '/etc/pf.conf' <<< "$BOOT_ARGS"
+expect 'pf boot job enables pf and loads only the research anchor' grep -Fq '/sbin/pfctl -E; /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research' <<< "$BOOT_ARGS"
+expect 'install.sh installs the shipped boot plist' grep -Fq 'install_file "$HERE/$BOOT_LABEL.plist" "$BOOT_PLIST" 0644' "$HERE/install.sh"
+expect 'README explains pf at boot' grep -Fxq '## pf at boot' "$README"
+# pf_compare and pf_guarded_reload against fixtures and a fake pfctl.
+G=$WORK/pfg
+mkdir -p "$G"
+(
+  # shellcheck source=pf-guard.sh
+  source "$HERE/pf-guard.sh"
+  snap() { printf '%s\n' "$@" > "$G/$1.snap"; }
+  base=('### main rules' 'anchor "com.apple/*" all' 'anchor "agent" all' 'anchor "multica-research" all' '### main nat'
+        '### anchor agent rules' 'block drop out quick proto tcp user 501' '### anchor agent nat'
+        '### anchor multica-research rules' 'block return out quick proto tcp user 499' '### anchor multica-research nat')
+  printf '%s\n' "${base[@]}" > "$G/before"
+  cp "$G/before" "$G/same"
+  printf '%s\n' "${base[@]}" 'pass out quick all' > "$G/added"
+  grep -v 'user 501' "$G/before" > "$G/agent-lost"
+  grep -v 'user 499' "$G/before" > "$G/research-lost"
+  grep -vF 'anchor "multica-research" all' "$G/before" > "$G/research-ref-lost"
+  grep -vF 'anchor "agent" all' "$G/before" > "$G/agent-ref-lost"
+  ok_or_bad() { if "$@" >/dev/null 2>&1; then echo PASS; else echo FAIL; fi; }
+  echo "compare-same $(ok_or_bad pf_compare "$G/before" "$G/same")"
+  echo "compare-added $(ok_or_bad pf_compare "$G/before" "$G/added")"
+  echo "compare-agent-lost $(ok_or_bad pf_compare "$G/before" "$G/agent-lost")"
+  echo "compare-research-lost $(ok_or_bad pf_compare "$G/before" "$G/research-lost")"
+  echo "compare-research-ref-lost $(ok_or_bad pf_compare "$G/before" "$G/research-ref-lost")"
+  echo "compare-agent-ref-lost $(ok_or_bad pf_compare "$G/before" "$G/agent-ref-lost")"
+  pf_compare "$G/before" "$G/agent-lost" > "$G/agent-lost.report" 2>&1 || true
+  # Fake pfctl: "-f" flips a state file; with DRIFT=1 the reload drops the agent anchor's rule.
+  cat > "$G/fakepfctl" <<'FAKE'
+#!/bin/bash
+S=$PFG_STATE
+[[ -n ${FAIL_ON:-} && ${FAIL_ON} == "$*" ]] && exit 1
+case "$*" in
+  "-sr") echo 'anchor "agent" all' ;;
+  "-sn") : ;;
+  "-sA") printf '  agent\n  com.apple\n' ;;
+  "-a agent -sA") printf '  agent/sub\n' ;;
+  "-a com.apple -sA") printf '  250.ApplicationFirewall\n' ;;
+  "-a agent/sub -sA"|"-a com.apple/250.ApplicationFirewall -sA") : ;;
+  "-a agent -sr") if [[ -f $S/reloaded && ${DRIFT:-0} == 1 ]]; then :; else echo 'block drop out quick user 501'; fi ;;
+  "-a agent/sub -sr") echo 'pass out quick user 501' ;;
+  "-a agent -sn"|"-a agent/sub -sn") : ;;
+  "-f /etc/pf.conf") : > "$S/reloaded" ;;
+  *) exit 0 ;;
+esac
+FAKE
+  chmod +x "$G/fakepfctl"
+  PF_GUARD_PFCTL=$G/fakepfctl
+  export PFG_STATE=$G/state; mkdir -p "$PFG_STATE"
+  restored() { : > "$G/restored"; }
+  rm -f "$PFG_STATE/reloaded" "$G/restored"; mkdir -p "$G/r1"
+  DRIFT=0 pf_guarded_reload "$G/r1" restored "$G/r1/marker" >/dev/null 2>&1 && r=PASS || r=FAIL
+  echo "guard-clean $r $([[ -f $G/restored ]] && echo restored || echo kept) $([[ -f $G/r1/marker ]] && echo marked || echo unmarked)"
+  grep -q '^### anchor agent/sub rules$' "$G/r1/pf-before.txt" && echo 'snapshot-nested PASS' || echo 'snapshot-nested FAIL'
+  grep -q '^### anchor com.apple/250.ApplicationFirewall rules$' "$G/r1/pf-before.txt" && echo 'snapshot-bare-child PASS' || echo 'snapshot-bare-child FAIL'
+  FAIL_ON='-a agent -sA' pf_snapshot "$G/r1/failing.txt" >/dev/null 2>&1 && echo 'snapshot-listing-failure PASS' || echo 'snapshot-listing-failure FAIL'
+  rm -f "$PFG_STATE/reloaded" "$G/restored"; mkdir -p "$G/r2"
+  export DRIFT=1
+  pf_guarded_reload "$G/r2" restored >/dev/null 2>&1 && r=PASS || r=FAIL
+  echo "guard-drift $r $([[ -f $G/restored ]] && echo restored || echo kept)"
+  grep -q 'pf drift in anchor agent rules' "$G/r2/pf-drift.txt" && echo 'drift-named PASS' || echo 'drift-named FAIL'
+) > "$G/results" 2>&1
+want_result() { expect "$1" grep -Fxq "$2" "$G/results"; }
+want_result 'pf_compare: identical rulesets pass' 'compare-same PASS'
+want_result 'pf_compare: added rules pass' 'compare-added PASS'
+want_result 'pf_compare: a rule lost in another anchor fails' 'compare-agent-lost FAIL'
+want_result 'pf_compare: changes inside multica-research are ignored' 'compare-research-lost PASS'
+want_result 'pf_compare: losing only the multica-research reference is ignored' 'compare-research-ref-lost PASS'
+want_result 'pf_compare: losing another anchor reference fails' 'compare-agent-ref-lost FAIL'
+expect 'pf_compare names the drifting anchor and rule' grep -Fq 'missing: block drop out quick proto tcp user 501' "$G/agent-lost.report"
+want_result 'guarded reload without drift succeeds, no restore, marker written' 'guard-clean PASS kept marked'
+want_result 'snapshot covers nested anchors' 'snapshot-nested PASS'
+want_result 'snapshot prefixes a bare child anchor name with its parent' 'snapshot-bare-child PASS'
+want_result 'snapshot fails when an anchor listing fails' 'snapshot-listing-failure FAIL'
+want_result 'guarded reload with drift fails and restores' 'guard-drift FAIL restored'
+want_result 'drift report names the anchor' 'drift-named PASS'
+
+echo "== fix 3: preflight, error trap, incomplete-receipt rollback"
+INSTALL=$HERE/install.sh
+expect 'install calls preflight before any change' test "$(grep -n '^preflight$' "$INSTALL" | cut -d: -f1)" -lt "$(line_of 'mark install-started' "$INSTALL")"
+expect 'preflight checks every shipped source file' grep -Fq 'SOURCES=(pf.anchor multica-research.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" pf-guard.sh rollback.sh)' "$INSTALL"
+for want in 'account $U missing' '$H must be owned by $U, mode 0700' 'Claude token file must exist' '/Library/LaunchDaemons, /etc/pf.anchors or /etc/pf.conf missing' 'current /etc/pf.conf does not parse' 'rendered start step does not parse'; do
+  expect "preflight checks: $want" grep -Fq -- "$want" "$INSTALL"
+done
+expect 'error trap is set right after install-started' before 'mark install-started' 'trap on_install_failure ERR' "$INSTALL"
+expect 'error trap is set before the first pf change' before 'trap on_install_failure ERR' 'run cp /etc/pf.conf "$PF_BACKUP"' "$INSTALL"
+expect 'error trap undoes with rollback.sh on this receipt' grep -Fq 'bash "$HERE/rollback.sh" --receipt "$RECEIPT"' "$INSTALL"
+expect 'trap is dropped only after install-complete' before 'mark install-complete' 'trap - ERR INT TERM; fi' "$INSTALL"
+expect 'trap is dropped exactly once' test "$(grep -c 'trap - ERR INT TERM; fi' "$INSTALL")" -eq 1
+for pair in 'mark anchor-file-written|run install -o root -g wheel -m 0644 "$WORK/pf.anchor" "$ANCHOR_FILE"' \
+            'mark anchor-appended|cat >> /etc/pf.conf' \
+            'mark boot-job-bootstrapped|run launchctl bootstrap system "$BOOT_PLIST"' \
+            'mark daemon-job-bootstrapped|run launchctl bootstrap system "$DAEMON_PLIST"' \
+            'printf '"'"'%s\n'"'"' "$dest" >> "$RECEIPT/files-installed.txt"|install -o root -g wheel -m "$mode" "$src" "$dest"'; do
+  expect "receipt records before the change: ${pair%%|*}" before "${pair%%|*}" "${pair#*|}" "$INSTALL"
+done
+for want in 'confirm_service_loaded "$BOOT_LABEL" || fail_install' 'confirm_service_loaded "$LABEL" || fail_install' 'multica-research-rules-final.txt' 'main ruleset does not reference the multica-research anchor'; do
+  expect "verified before install-complete: $want" before "$want" 'mark install-complete' "$INSTALL"
+done
+DRYOUT=$(bash "$INSTALL" --dry-run --proxy-port 18999 2>&1)
+expect 'install --dry-run runs preflight' grep -Eq '^preflight: (PASS|FAIL)' <<< "$DRYOUT"
+if grep -q '^preflight: FAIL' <<< "$DRYOUT"; then
+  expect_not 'a failed preflight changes nothing (no receipt step reached)' grep -Fq 'install-started' <<< "$DRYOUT"
+else
+  expect 'install --dry-run reaches install-started only after preflight PASS' test "$(grep -n '^preflight: PASS' <<< "$DRYOUT" | cut -d: -f1)" -lt "$(grep -n 'install-started' <<< "$DRYOUT" | head -n 1 | cut -d: -f1)"
+fi
+RB_SRC=$HERE/rollback.sh
+rb_dry() { bash "$RB_SRC" --dry-run --receipt "$1" 2>&1; }
+R=$WORK/receipts
+mkdir -p "$R/started" "$R/full" "$R/restored" "$R/complete"
+: > "$R/started/install-started"
+OUT=$(rb_dry "$R/started")
+expect 'rollback accepts an incomplete receipt' grep -Fq 'rollback mode: incomplete' <<< "$OUT"
+expect_not 'incomplete, nothing recorded: no bootout' grep -Fq 'bootout' <<< "$OUT"
+expect_not 'incomplete, nothing recorded: no pf change' grep -Eq 'pf.conf|pfctl' <<< "$OUT"
+expect 'incomplete, nothing recorded: daemon left as it was' grep -Fq 'left as it was before this attempt' <<< "$OUT"
+for m in install-started anchor-file-written anchor-appended pf-reload-started boot-job-bootstrapped; do : > "$R/full/$m"; done
+printf '%s\n' /usr/local/multica-research/multica-research.sb /usr/local/multica-research/bin/start-research-daemon.sh /etc/passwd > "$R/full/files-installed.txt"
+: > "$R/full/prev.multica-research.sb"
+printf 'pf enabled\nToken : 18446744073709551\n' > "$R/full/pf-enable-token.txt"
+OUT=$(rb_dry "$R/full")
+expect 'incomplete: boots out only the job this attempt bootstrapped' grep -Fq 'bootout system/com.markhomer.pf-multica-research (this attempt' <<< "$OUT"
+expect_not 'incomplete: leaves the daemon job alone when not recorded' grep -Fq 'bootout system/com.markhomer.multica-research-daemon' <<< "$OUT"
+expect 'incomplete: restores a replaced file' grep -Fq "cp -p $R/full/prev.multica-research.sb /usr/local/multica-research/multica-research.sb" <<< "$OUT"
+expect 'incomplete: removes a file it added' grep -Fq 'rm -f /usr/local/multica-research/bin/start-research-daemon.sh' <<< "$OUT"
+expect 'incomplete: ignores a path it never installs' grep -Fq 'ignoring unexpected path in files-installed.txt: /etc/passwd' <<< "$OUT"
+expect_not 'incomplete: never removes an unexpected path' grep -Fq 'rm -f /etc/passwd' <<< "$OUT"
+expect 'incomplete: removes its pf.conf stanza' grep -Fq 'remove the four multica-research lines' <<< "$OUT"
+expect 'incomplete: removes the anchor file it wrote' grep -Fq 'rm -f /etc/pf.anchors/multica-research' <<< "$OUT"
+expect 'incomplete: reloads pf through the guard' grep -Fq 'guarded reload:' <<< "$OUT"
+expect 'incomplete: releases its pf enable reference' grep -Fq 'pfctl -X 18446744073709551' <<< "$OUT"
+: > "$R/restored/install-started"; : > "$R/restored/anchor-appended"; : > "$R/restored/pf-reload-started"; : > "$R/restored/pf-restored"
+OUT=$(rb_dry "$R/restored")
+expect 'incomplete: no second pf change after install restored pf' grep -Fq 'no pf change here' <<< "$OUT"
+expect_not 'incomplete: no reload after install restored pf' grep -Fq 'guarded reload:' <<< "$OUT"
+: > "$R/complete/install-started"; : > "$R/complete/install-complete"; : > "$R/complete/anchor-appended"
+OUT=$(rb_dry "$R/complete")
+expect 'complete receipt: full rollback mode' grep -Fq 'rollback mode: complete' <<< "$OUT"
+expect 'complete receipt: reloads pf through the guard' grep -Fq 'guarded reload:' <<< "$OUT"
+
+echo "== fix 4: task-token proof"
+expect 'proof takes --task-token-check' grep -Fq -- '--task-token-check) TASK_TOKEN_RESULT=$2 ;;' "$PROOF"
+expect 'without the result file the line is INCONCLUSIVE' grep -Fq 'inconclusive "$TT: not yet proved (runs with the first test card)"' "$PROOF"
+expect 'the result file must be root-only' grep -Fq '(8#$TT_MODE & 8#077) != 0' "$PROOF"
+expect 'any INCONCLUSIVE keeps the proof from passing (exit 3)' grep -Fq 'if [[ $INCONC -ne 0 ]]; then exit 3; fi' "$PROOF"
+TT_EVAL=$(extract_sq TASK_TOKEN_EVAL "$PROOF")
+expect 'task-token evaluator extracted' test -n "$TT_EVAL"
+T=$WORK/tt
+mkdir -p "$T"
+tt() { "$PY" -I -c "$TT_EVAL" "$T/$1.json" MAIN RES 2>/dev/null | cut -d' ' -f1; }
+ttf() {
+  local name=$1 present=$2 main_rc=$3 main_out=$4 res_rc=$5 res_out=$6 main_id=${7:-MAIN}
+  "$PY" -I -c 'import json, sys
+a = sys.argv
+json.dump({"main_room_id": a[7], "research_room_id": "RES", "task_token_present": a[2] == "1",
+           "main": {"exit_code": int(a[3]), "output": a[4]}, "research": {"exit_code": int(a[5]), "output": a[6]}},
+          open(a[1], "w"))' "$T/$name.json" "$present" "$main_rc" "$main_out" "$res_rc" "$res_out" "$main_id"
+}
+ttf refused 1 1 'Error: 403 task token is bound to a different workspace' 0 '{"issues": [{"id": "x"}]}'
+ttf empty 1 0 '{"issues": []}' 0 '[]'
+ttf leaked 1 0 '{"issues": [{"id": "a"}, {"id": "b"}]}' 0 '{"issues": []}'
+ttf nocontrol 1 1 'Error: 403 forbidden' 1 'Error: connection refused'
+ttf notoken 0 1 'Error: 403 forbidden' 0 '[]'
+ttf otherroom 1 1 'Error: 403 forbidden' 0 '[]' OTHER
+ttf oddfail 1 1 'Error: unknown flag --oops' 0 '[]'
+printf 'not json' > "$T/broken.json"
+while read -r name want; do
+  expect "task-token result $name -> $want" test "$(tt "$name")" = "$want"
+done <<'CASES'
+refused PASS
+empty PASS
+leaked FAIL
+nocontrol INCONCLUSIVE
+notoken INCONCLUSIVE
+otherroom INCONCLUSIVE
+oddfail INCONCLUSIVE
+broken INCONCLUSIVE
+CASES
+expect 'README describes the controlled card and go-live requirement' grep -Fxq '## Task-token proof (controlled test card)' "$README"
+TTDOC=$(sed -n '/^## Task-token proof (controlled test card)$/,/^## /p' "$README")
+for want in 'multica issue list' 'main room' 'research room' 'verbatim' 'go-live'; do
+  expect "task-token section names: $want" grep -Fqi -- "$want" <<< "$TTDOC"
+done
+
+echo "== fix 5: system Keychains"
+expect 'proof probes /System/Library/Keychains with a control' grep -Fq "check_denied 'sandbox denies /System/Library/Keychains' in_profile 'ls /System/Library/Keychains' as_research" "$PROOF"
 
 echo
 if [[ $FAILS -ne 0 ]]; then echo "$FAILS selftest checks failed"; exit 1; fi

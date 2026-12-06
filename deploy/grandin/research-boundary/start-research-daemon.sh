@@ -6,9 +6,12 @@
 #   1. reads minutes per job from the GH OS settings file (spec v0.8
 #      interface 6/6a: no symlink follow, version 1, integers, 5..120, else 40)
 #      and records the value in force for the homer-workspace report;
-#   2. reads the Claude token from the root-owned token file into the
+#   2. stops every process multica-research still owns (SIGKILL, bounded
+#      wait, refuses to start if any survive), so no leftover or hidden
+#      daemon or task outlives a restart;
+#   3. reads the Claude token from the root-owned token file into the
 #      environment (never argv, never logged);
-#   3. drops to multica-research (setgroups, setgid, setuid; verified
+#   4. drops to multica-research (setgroups, setgid, setuid; verified
 #      irreversible) and execs sandbox-exec with the research profile, which
 #      execs the daemon.
 # Everything this step reads or runs is root-owned and outside the account's
@@ -54,7 +57,7 @@ root_only() {
   [[ $owner == root ]] || die "$path not owned by root"
   (( (8#$mode & 8#022) == 0 )) || die "$path writable by group or others"
 }
-for p in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$BIN/start-research-daemon.sh" "$PROFILE" "$PY" /usr/bin/sandbox-exec; do
+for p in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$BIN/start-research-daemon.sh" "$PROFILE" "$PY" /usr/bin/sandbox-exec /usr/bin/pgrep /usr/bin/pkill; do
   root_only "$p"
 done
 
@@ -140,7 +143,29 @@ if ! "$PY" -I -c "$IN_FORCE_PY" "$IN_FORCE_BASE" "$IN_FORCE_REL" "$IN_FORCE_OWNE
   log "WARNING: could not record $IN_FORCE_BASE/$IN_FORCE_REL"
 fi
 
-# --- 2. Claude token (root-owned file, read once, environment only) --------
+# --- 2. Stop every process the account still owns -------------------------
+# A task runs as the same account as the daemon, so it can leave processes
+# behind, including a second daemon under another CLI profile. None of them
+# survives a restart: SIGKILL everything owned by the account (real or
+# effective uid), repeat until none remain (bounded, about 10 s), and refuse
+# to start if any is left. Only counts are logged. Runs before the token is
+# read, so these helpers never carry it in their environment.
+count_account_procs() {
+  { /usr/bin/pgrep -u "$U" || true; /usr/bin/pgrep -U "$U" || true; } 2>/dev/null \
+    | /usr/bin/sort -u | /usr/bin/wc -l | /usr/bin/tr -d ' '
+}
+FOUND=$(count_account_procs)
+for ((i = 0; i < 20; i++)); do
+  [[ $(count_account_procs) -eq 0 ]] && break
+  /usr/bin/pkill -KILL -u "$U" 2>/dev/null || true
+  /usr/bin/pkill -KILL -U "$U" 2>/dev/null || true
+  /bin/sleep 0.5
+done
+LEFT=$(count_account_procs)
+log "leftover $U processes before start: $FOUND found, $LEFT remaining after SIGKILL"
+[[ $LEFT -eq 0 ]] || die "$LEFT $U processes survived SIGKILL"
+
+# --- 3. Claude token (root-owned file, read once, environment only) --------
 root_only "$ROOT/etc"
 [[ -f $TOKEN_FILE && ! -L $TOKEN_FILE ]] || die 'Claude token file missing (run enter-claude-token.sh)'
 read -r TOKEN_META < <(/usr/bin/stat -f '%Su:%Sg %Lp' "$TOKEN_FILE")
@@ -153,7 +178,7 @@ if [[ -z $CLAUDE_CODE_OAUTH_TOKEN || $CLAUDE_CODE_OAUTH_TOKEN =~ [[:space:]] ]];
 fi
 export CLAUDE_CODE_OAUTH_TOKEN
 
-# --- 3. Daemon environment (flags below repeat the limits: flag > env > the
+# --- 4. Daemon environment (flags below repeat the limits: flag > env > the
 # account-writable ~/.multica/config.json, server/cmd/multica/cmd_daemon.go) --
 export MULTICA_SERVER_URL=http://127.0.0.1:8080
 export MULTICA_WORKSPACES_ROOT=$H/multica_workspaces
@@ -174,7 +199,7 @@ export NO_PROXY=127.0.0.1,localhost
 export no_proxy=$NO_PROXY
 export PATH=$BIN:/usr/bin:/bin
 
-# --- 4. Privilege drop, then Seatbelt, then the daemon ---------------------
+# --- 5. Privilege drop, then Seatbelt, then the daemon ---------------------
 # Runs as root until setuid; HOME/TMPDIR/USER/LOGNAME switch to the account
 # only after the drop. The account's stdout/stderr logs are opened as the
 # account (no root write into its home).
