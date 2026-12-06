@@ -6,7 +6,9 @@
 #   sudo bash install.sh --proxy-port N
 #
 # Order: (1) preflight every source file, the account, its paths and the
-# launchd/pf prerequisites, changing nothing; (2) open a receipt and an error
+# launchd/pf prerequisites, changing nothing; it refuses to run while either
+# research job is loaded (run rollback.sh first), so a failed attempt never
+# stops a job it did not start; (2) open a receipt and an error
 # trap; every change is recorded in the receipt BEFORE it is made; (3) pf,
 # with a guarded reload (pf-guard.sh); (4) files and jobs; (5) verify both
 # jobs and the effective anchor rules; (6) write install-complete and only
@@ -63,16 +65,17 @@ capture() {
 # A receipt marker is written BEFORE the change it names, so a killed run
 # still leaves rollback.sh enough to undo it.
 mark() { say "touch $RECEIPT/$1"; if [[ $DRY -eq 0 ]]; then : > "$RECEIPT/$1"; fi; }
-wait_for_service_gone() {
-  local label=$1 elapsed
-  say "wait for launchctl print system/$label to report service gone (15s timeout)"
+service_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
+# Re-checked just before each bootstrap: the job must still not be loaded, so
+# the receipt never claims (and rollback never boots out) someone else's job.
+require_not_loaded() {
+  local label=$1
+  say "launchctl print system/$label (must not be loaded)"
   [[ $DRY -eq 0 ]] || return 0
-  for ((elapsed=0; elapsed<15; elapsed++)); do
-    if ! launchctl print "system/$label" >/dev/null 2>&1; then return 0; fi
-    sleep 1
-  done
-  echo "timed out waiting for system/$label to unload after bootout" >&2
-  return 1
+  if service_loaded "$label"; then
+    echo "system/$label was loaded after preflight; this attempt leaves it alone" >&2
+    return 1
+  fi
 }
 confirm_service_loaded() {
   local label=$1
@@ -161,6 +164,13 @@ preflight() {
 
   # launchd and pf prerequisites.
   [[ -x /bin/launchctl && -x /sbin/pfctl ]] || preflight_fail 'launchctl or pfctl missing'
+  # No reinstall over loaded jobs: install never boots out a job it did not
+  # bootstrap, so a failed attempt cannot leave a running wall stopped.
+  for f in "$BOOT_LABEL" "$LABEL"; do
+    if service_loaded "$f"; then
+      preflight_fail "system/$f is loaded; run 'sudo bash $HERE/rollback.sh' first (stops the research wall), then install.sh again"
+    fi
+  done
   [[ -d /Library/LaunchDaemons && -d /etc/pf.anchors && -f /etc/pf.conf && ! -L /etc/pf.conf ]] \
     || preflight_fail '/Library/LaunchDaemons, /etc/pf.anchors or /etc/pf.conf missing'
   if grep -q "anchor \"$ANCHOR\"" /etc/pf.conf &&
@@ -331,21 +341,16 @@ install_file "$WORK/start-research-daemon.sh" "$START" 0755
 install_file "$HERE/$LABEL.plist" "$DAEMON_PLIST" 0644
 install_file "$HERE/$BOOT_LABEL.plist" "$BOOT_PLIST" 0644
 
-mark boot-job-booted-out
-say "launchctl bootout system/$BOOT_LABEL (not-loaded tolerated)"
-if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
-wait_for_service_gone "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL did not unload"
+require_not_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL is loaded"
 mark boot-job-bootstrapped
 run launchctl bootstrap system "$BOOT_PLIST"
 confirm_service_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL not loaded"
 
-# Restart the research daemon. Record log positions first: the proof checks
+# Start the research daemon. Record log positions first: the proof checks
 # only bytes written after this point. The start step itself stops every
-# leftover multica-research process before the new daemon starts.
-mark daemon-job-booted-out
-say "launchctl bootout system/$LABEL (not-loaded tolerated)"
-if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
-wait_for_service_gone "$LABEL" || fail_install "system/$LABEL did not unload"
+# leftover multica-research process and waits for the pf wall before the
+# daemon starts.
+require_not_loaded "$LABEL" || fail_install "system/$LABEL is loaded"
 say "record $RECEIPT/daemon-log-baseline.txt and daemon-stderr-baseline.txt"
 if [[ $DRY -eq 0 ]]; then
   for pair in "$H/.multica/daemon.log:daemon-log-baseline.txt" "$H/.multica/research-daemon.err.log:daemon-stderr-baseline.txt"; do

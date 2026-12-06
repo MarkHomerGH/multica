@@ -33,10 +33,11 @@ if [[ -z $RECEIPT ]]; then
   if [[ $DRY -eq 1 ]]; then
     RECEIPT=$RECEIPT_ROOT/original-install
   else
+    # The newest complete install that added the stanza and is not yet
+    # rolled back (receipt names are UTC timestamps, so they sort by time).
     for candidate in "$RECEIPT_ROOT"/*; do
-      if [[ -f $candidate/anchor-appended && -f $candidate/install-complete ]]; then
+      if [[ -f $candidate/anchor-appended && -f $candidate/install-complete && ! -f $candidate/rolled-back ]]; then
         RECEIPT=$candidate
-        break
       fi
     done
     [[ -n $RECEIPT ]] || { echo 'no original install receipt found; pass --receipt' >&2; exit 1; }
@@ -71,6 +72,28 @@ else
 fi
 if [[ $MODE == complete && $DRY -eq 0 ]] && ! has anchor-appended; then
   echo "receipt did not add the pf.conf stanza: $RECEIPT; use the original install receipt" >&2; exit 1
+fi
+# Complete mode puts the anchor file back as it was before that install
+# (anchor-before), or removes it only when that install created it. Either
+# way only if the file is still exactly what that install wrote; checked
+# here, before anything changes.
+ANCHOR_ACTION=none
+if [[ $MODE == complete ]]; then
+  say "cmp $ANCHOR_FILE $RECEIPT/pf.anchor.rendered (must match what the install wrote)"
+  if [[ $DRY -eq 0 ]]; then
+    if [[ ! -e $ANCHOR_FILE ]]; then
+      echo "anchor file already absent: $ANCHOR_FILE; leaving it absent"
+    elif [[ ! -f $RECEIPT/pf.anchor.rendered ]] || ! cmp -s "$ANCHOR_FILE" "$RECEIPT/pf.anchor.rendered"; then
+      echo "rollback stopped before any change: $ANCHOR_FILE is not the file this install wrote ($RECEIPT/pf.anchor.rendered); inspect it, then re-run" >&2
+      exit 1
+    elif has anchor-before; then
+      ANCHOR_ACTION=restore
+    elif has anchor-file-written; then
+      ANCHOR_ACTION=remove
+    fi
+  else
+    if has anchor-before; then ANCHOR_ACTION=restore; else ANCHOR_ACTION=remove; fi
+  fi
 fi
 echo "rollback mode: $MODE (receipt $RECEIPT)"
 
@@ -146,13 +169,17 @@ if [[ $MODE == complete ]]; then
 
   # Remove only the exact research stanza and its two marker comments. A
   # saved whole pf.conf from install time is never restored: another owner's
-  # anchors may have changed since. The anchor file goes only after the
-  # guarded reload passed.
+  # anchors may have changed since. The anchor file is put back or removed
+  # only after the guarded reload passed (checked against the install's copy
+  # above; pf.conf no longer references it).
   save_pf_state
   remove_stanza
   guarded_reload
   flush_research_anchor
-  run rm -f "$ANCHOR_FILE"
+  case $ANCHOR_ACTION in
+    restore) run install -o root -g wheel -m 0644 "$RECEIPT/anchor-before" "$ANCHOR_FILE" ;;
+    remove) run rm -f "$ANCHOR_FILE" ;;
+  esac
   if [[ $DRY -eq 0 ]]; then : > "$RECEIPT/rolled-back"; fi
   echo "research daemon stopped and its wall removed (receipt $RECEIPT); pf remains enabled"
   echo "the account, binaries and token file remain; re-run install.sh to restore the wall"
@@ -220,9 +247,9 @@ if has pf-enable-token.txt; then
 fi
 if [[ $DRY -eq 0 ]]; then : > "$RECEIPT/rolled-back"; fi
 echo "incomplete install undone (receipt $RECEIPT)"
-if has daemon-job-booted-out || has daemon-job-bootstrapped; then
-  echo 'research daemon: stopped (this attempt had stopped or restarted it); re-run install.sh to start it inside a complete wall'
+if has daemon-job-bootstrapped; then
+  echo 'research daemon: stopped (this attempt had started it); re-run install.sh to start it inside a complete wall'
 else
-  echo 'research daemon: left as it was before this attempt'
+  echo 'research daemon: left as it was before this attempt (install never stops a loaded job)'
 fi
 echo 'directories install.sh created (account state dirs, the start log dir) remain; they hold no wall state'

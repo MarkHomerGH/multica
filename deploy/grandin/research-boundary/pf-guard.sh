@@ -5,11 +5,12 @@
 #      then every anchor `pfctl -sA` lists, recursing with `pfctl -a <anchor>
 #      -sA` into each anchor's children, each with its own `-sr` and `-sn`);
 #   2. reload /etc/pf.conf;
-#   3. snapshot again and require every rule that was present before, outside
-#      the multica-research anchor, to still be present;
-#   4. on any drift, name the anchor/section and the missing rule text (rule
-#      text is not secret), run the caller's restore step, which re-loads the
-#      saved pre-change pf.conf, and return non-zero.
+#   3. snapshot again and require every section outside the multica-research
+#      anchor to hold the same rules in the same order (duplicates included);
+#      only this anchor and the main ruleset's reference to it may differ;
+#   4. on any drift, name the section and the missing or added rule text
+#      (rule text is not secret), run the caller's restore step, which
+#      re-loads the saved pre-change pf.conf, and return non-zero.
 # Rules only one live ruleset held (loaded at runtime by another owner and in
 # no file) cannot be brought back by any reload; the drift report names them
 # so their owner can reload them.
@@ -68,30 +69,48 @@ pf_snapshot() {
   done < "$out.anchors"
 }
 
-# pf_compare BEFORE AFTER: exit 0 when every rule in BEFORE outside the
-# multica-research anchor (and outside the main ruleset's own reference to
-# it) is still in AFTER's same section. Prints each drifting section and its
-# missing rules.
+# pf_compare BEFORE AFTER: exit 0 only when every section outside the
+# multica-research anchor holds the same rules in the same order, with the
+# same duplicates. The only difference allowed is this boundary's own: the
+# multica-research anchor's sections, and the main ruleset's reference to it
+# (added by install, removed by rollback). A section absent on one side
+# counts as empty. For each changed section it prints one plain line naming
+# it, then the rules missing or added (with repeats), or that the same rules
+# now run in a different order.
 pf_compare() {
   /usr/bin/awk '
-    FNR == 1 { file++ }
-    /^### / { sec = substr($0, 5); next }
-    file == 1 {
+    { f = (FILENAME == ARGV[1]) ? 1 : 2 }
+    /^### / {
+      sec = substr($0, 5)
+      if (!(sec in known)) { known[sec] = 1; secs[++ns] = sec }
+      next
+    }
+    NF == 0 { next }
+    {
       if (sec ~ /^anchor multica-research( |\/)/) next
       if (sec ~ /^main / && $0 ~ /"multica-research(\/[^"]*)?"/) next
-      before[sec SUBSEP $0] = 1; order[++n] = sec SUBSEP $0; next
+      k = f SUBSEP sec
+      line[k, ++cnt[k]] = $0
     }
-    file == 2 { after[sec SUBSEP $0] = 1 }
     END {
       drift = 0
-      for (i = 1; i <= n; i++) {
-        k = order[i]
-        if (k in after || k in seen) continue
-        seen[k] = 1
-        split(k, part, SUBSEP)
-        if (!(part[1] in named)) { printf "pf drift in %s:\n", part[1]; named[part[1]] = 1 }
-        printf "  missing: %s\n", part[2]
+      for (s = 1; s <= ns; s++) {
+        sec = secs[s]
+        if (sec ~ /^anchor multica-research( |\/)/) continue
+        b = 1 SUBSEP sec; a = 2 SUBSEP sec
+        nb = cnt[b] + 0; na = cnt[a] + 0
+        same = (nb == na)
+        for (i = 1; same && i <= nb; i++) if (line[b, i] != line[a, i]) same = 0
+        if (same) continue
         drift = 1
+        printf "pf drift: the %s section changed (%d rules before, %d after)\n", sec, nb, na
+        split("", m)
+        for (i = 1; i <= nb; i++) m[line[b, i]]++
+        for (i = 1; i <= na; i++) m[line[a, i]]--
+        listed = 0
+        for (i = 1; i <= nb; i++) if (m[line[b, i]] > 0) { printf "  missing: %s\n", line[b, i]; m[line[b, i]]--; listed = 1 }
+        for (i = 1; i <= na; i++) if (m[line[a, i]] < 0) { printf "  added: %s\n", line[a, i]; m[line[a, i]]++; listed = 1 }
+        if (!listed) printf "  same rules, different order (pf evaluates them top to bottom)\n"
       }
       exit drift
     }' "$1" "$2"
@@ -128,7 +147,7 @@ pf_guarded_reload() {
   fi
   if ! pf_compare "$dir/pf-before.txt" "$dir/pf-after.txt" > "$dir/pf-drift.txt"; then
     cat "$dir/pf-drift.txt" >&2
-    echo 'pf: rules outside multica-research changed; restoring the saved pre-change pf.conf' >&2
+    echo 'pf: rules outside multica-research changed (text, count or order); restoring the saved pre-change pf.conf' >&2
     "$restore" || echo 'pf: RESTORE FAILED; inspect /etc/pf.conf and pfctl -sr now' >&2
     echo 'pf: rules that existed only in the live ruleset (in no file) cannot be restored by a reload; their owner must reload them' >&2
     return 1

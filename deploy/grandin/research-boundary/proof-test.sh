@@ -356,6 +356,19 @@ check 'pf anchor has exactly 4 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1
 other_user_rule() { grep -E 'user' <<< "$PF_RULES" | grep -Evq "user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"; }
 check 'pf anchor names no other user' fail other_user_rule
 
+# Boot order: the start step waits for the pf wall before it reads the token
+# or starts the daemon; its last pf line in the root-owned start log says how
+# the last start went.
+check 'start step waits for the pf wall (bounded, 60 s) before the daemon' success grep -Fxq 'PF_WAIT_SECONDS=60' "$START"
+LAST_PF_LINE=$(grep -E 'start-research-daemon: (pf wall ready after|refusing to start: pf wall not ready)' "$START_LOG_DIR/start.log" 2>/dev/null | tail -n 1 || true)
+if [[ $LAST_PF_LINE == *'pf wall ready after'* ]]; then
+  pass 'last daemon start found the pf wall ready before starting (start.log)'
+elif [[ -n $LAST_PF_LINE ]]; then
+  fail 'last daemon start refused: pf wall not ready (start.log)'
+else
+  fail "no pf wall line in $START_LOG_DIR/start.log (start step without the pf gate?)"
+fi
+
 echo "== filesystem (inside the profile)"
 check 'sandbox starts the Multica CLI' success in_profile "'$BIN/multica' --version"
 check 'sandbox starts the Claude CLI from HOME' success in_profile "'$BIN/claude' --version"

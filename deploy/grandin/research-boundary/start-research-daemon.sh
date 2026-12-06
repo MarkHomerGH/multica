@@ -9,9 +9,13 @@
 #   2. stops every process multica-research still owns (SIGKILL, bounded
 #      wait, refuses to start if any survive), so no leftover or hidden
 #      daemon or task outlives a restart;
-#   3. reads the Claude token from the root-owned token file into the
+#   3. waits (at most 60 s) for the pf wall: pf enabled, the main ruleset
+#      referencing the multica-research anchor, and that anchor holding
+#      exactly the research rules for this proxy port and the account's uid;
+#      if it never appears, logs one line and exits non-zero (no daemon);
+#   4. reads the Claude token from the root-owned token file into the
 #      environment (never argv, never logged);
-#   4. drops to multica-research (setgroups, setgid, setuid; verified
+#   5. drops to multica-research (setgroups, setgid, setuid; verified
 #      irreversible) and execs sandbox-exec with the research profile, which
 #      execs the daemon.
 # Everything this step reads or runs is root-owned and outside the account's
@@ -34,6 +38,10 @@ PY=/usr/bin/python3
 MAX_CONCURRENT=2
 PROXY_PORT=__RESEARCH_PROXY_PORT__
 RESEARCH_TMP=__RESEARCH_TMP__
+PFCTL=/sbin/pfctl
+PF_ANCHOR=multica-research
+PF_WAIT_SECONDS=60
+PF_POLL_SECONDS=2
 
 log() { printf '%s start-research-daemon: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "refusing to start: $*"; exit 1; }
@@ -57,7 +65,7 @@ root_only() {
   [[ $owner == root ]] || die "$path not owned by root"
   (( (8#$mode & 8#022) == 0 )) || die "$path writable by group or others"
 }
-for p in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$BIN/start-research-daemon.sh" "$PROFILE" "$PY" /usr/bin/sandbox-exec /usr/bin/pgrep /usr/bin/pkill; do
+for p in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$BIN/start-research-daemon.sh" "$PROFILE" "$PY" /usr/bin/sandbox-exec /usr/bin/pgrep /usr/bin/pkill /usr/bin/id "$PFCTL"; do
   root_only "$p"
 done
 
@@ -165,7 +173,59 @@ LEFT=$(count_account_procs)
 log "leftover $U processes before start: $FOUND found, $LEFT remaining after SIGKILL"
 [[ $LEFT -eq 0 ]] || die "$LEFT $U processes survived SIGKILL"
 
-# --- 3. Claude token (root-owned file, read once, environment only) --------
+# --- 3. Wait for the pf wall -------------------------------------------------
+# At boot this job and the pf jobs (com.apple.pfctl loads /etc/pf.conf, the
+# research boot job enables pf and loads the anchor) run in no fixed order.
+# The daemon starts only once pfctl (root, kernel state) shows: pf enabled;
+# the main ruleset's `anchor "multica-research"` reference; and in that
+# anchor exactly the shipped two rules as pfctl expands them (a pass per
+# allowed port, 8080 and the proxy port, and a block per protocol), all for
+# the account's uid. KeepAlive is false, so a timeout leaves the daemon down
+# until a restart; the bridge's runner-offline Desk card reports it.
+# pf_wall_ready UID: 0 when ready; sets PF_ENABLED, PF_REFERENCED, PF_RULES.
+pf_wall_ready() {
+  local uid=$1 info main rules line slot pass8080=0 passproxy=0 blocktcp=0 blockudp=0 other=0
+  PF_ENABLED=no PF_REFERENCED=no PF_RULES=no
+  # Whole outputs first, then match (no early-exit grep on a pipe under pipefail).
+  info=$("$PFCTL" -s info 2>/dev/null) || info=''
+  main=$("$PFCTL" -sr 2>/dev/null) || main=''
+  rules=$("$PFCTL" -a "$PF_ANCHOR" -sr 2>/dev/null) || rules=''
+  if /usr/bin/grep -Eq '^Status: Enabled( |$)' <<< "$info"; then PF_ENABLED=yes; fi
+  if /usr/bin/grep -Eq "^anchor \"$PF_ANCHOR\"( |\$)" <<< "$main"; then PF_REFERENCED=yes; fi
+  rules=$(/usr/bin/sed -E 's/[[:space:]]*=[[:space:]]*/ /g' <<< "$rules")
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    slot=other
+    if [[ $line =~ ^pass\ out\ quick\ (inet\ )?proto\ tcp\ from\ any\ to\ 127\.0\.0\.1\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
+      if [[ ${BASH_REMATCH[3]} == "$uid" && ${BASH_REMATCH[2]} == 8080 ]]; then slot=pass8080; fi
+      if [[ ${BASH_REMATCH[3]} == "$uid" && ${BASH_REMATCH[2]} == "$PROXY_PORT" ]]; then slot=passproxy; fi
+    elif [[ $line =~ ^block\ return\ out\ quick\ proto\ (tcp|udp)(\ all)?\ user\ ([0-9]+)$ && ${BASH_REMATCH[3]} == "$uid" ]]; then
+      slot=block${BASH_REMATCH[1]}
+    fi
+    case $slot in
+      pass8080) pass8080=$((pass8080 + 1)) ;;
+      passproxy) passproxy=$((passproxy + 1)) ;;
+      blocktcp) blocktcp=$((blocktcp + 1)) ;;
+      blockudp) blockudp=$((blockudp + 1)) ;;
+      *) other=$((other + 1)) ;;
+    esac
+  done <<< "$rules"
+  if [[ $pass8080$passproxy$blocktcp$blockudp$other == 11110 ]]; then PF_RULES=yes; fi
+  [[ $PF_ENABLED == yes && $PF_REFERENCED == yes && $PF_RULES == yes ]]
+}
+RESEARCH_UID=$(/usr/bin/id -u "$U") || die "account $U missing"
+[[ $RESEARCH_UID =~ ^[0-9]+$ && $RESEARCH_UID -ne 0 ]] || die "account $U has an invalid uid"
+PF_WAITED=0
+until pf_wall_ready "$RESEARCH_UID"; do
+  if (( PF_WAITED >= PF_WAIT_SECONDS )); then
+    die "pf wall not ready after ${PF_WAIT_SECONDS}s (pf enabled: $PF_ENABLED; main ruleset references $PF_ANCHOR: $PF_REFERENCED; research rules as expected: $PF_RULES)"
+  fi
+  /bin/sleep "$PF_POLL_SECONDS"
+  PF_WAITED=$((PF_WAITED + PF_POLL_SECONDS))
+done
+log "pf wall ready after ${PF_WAITED}s"
+
+# --- 4. Claude token (root-owned file, read once, environment only) --------
 root_only "$ROOT/etc"
 [[ -f $TOKEN_FILE && ! -L $TOKEN_FILE ]] || die 'Claude token file missing (run enter-claude-token.sh)'
 read -r TOKEN_META < <(/usr/bin/stat -f '%Su:%Sg %Lp' "$TOKEN_FILE")
@@ -178,7 +238,7 @@ if [[ -z $CLAUDE_CODE_OAUTH_TOKEN || $CLAUDE_CODE_OAUTH_TOKEN =~ [[:space:]] ]];
 fi
 export CLAUDE_CODE_OAUTH_TOKEN
 
-# --- 4. Daemon environment (flags below repeat the limits: flag > env > the
+# --- 5. Daemon environment (flags below repeat the limits: flag > env > the
 # account-writable ~/.multica/config.json, server/cmd/multica/cmd_daemon.go) --
 export MULTICA_SERVER_URL=http://127.0.0.1:8080
 export MULTICA_WORKSPACES_ROOT=$H/multica_workspaces
@@ -199,7 +259,7 @@ export NO_PROXY=127.0.0.1,localhost
 export no_proxy=$NO_PROXY
 export PATH=$BIN:/usr/bin:/bin
 
-# --- 5. Privilege drop, then Seatbelt, then the daemon ---------------------
+# --- 6. Privilege drop, then Seatbelt, then the daemon ---------------------
 # Runs as root until setuid; HOME/TMPDIR/USER/LOGNAME switch to the account
 # only after the drop. The account's stdout/stderr logs are opened as the
 # account (no root write into its home).

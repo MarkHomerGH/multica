@@ -3,7 +3,8 @@
 <!-- Boot job for the research wall's pf anchor. It never reloads /etc/pf.conf
      (macOS's own com.apple.pfctl does that at boot): it only enables pf and
      loads this boundary's anchor file into the multica-research anchor, so it
-     cannot replace the main ruleset or any other owner's anchor. -->
+     cannot replace the main ruleset or any other owner's anchor. Both steps
+     must succeed (&&), so a failed enable is a failed job. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -12,7 +13,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>/sbin/pfctl -E; /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research</string>
+    <string>/sbin/pfctl -E &amp;&amp; /sbin/pfctl -a multica-research -f /etc/pf.anchors/multica-research</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
