@@ -1,5 +1,5 @@
-ACCESS_ALLOWED_EMAILS	from-env	Sign-in allowlist follows ALLOWED_EMAILS from deploy environment
-ALLOWED_EMAILS	from-env	Single account allowlist from deploy environment
+ACCESS_ALLOWED_EMAILS	from-env	Sign-in allowlist: ALLOWED_EMAILS from deploy environment plus the fixed research login
+ALLOWED_EMAILS	from-env	One account from deploy environment plus the fixed research login
 ALLOWED_EMAIL_DOMAINS	pinned	Grandin override fixes this service setting
 ALLOW_PRIVATE_CLI_CALLBACK	default-ok	Upstream empty default leaves this optional feature off
 ALLOW_SIGNUP	pinned	Grandin override fixes this service setting

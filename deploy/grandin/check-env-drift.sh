@@ -76,13 +76,24 @@ for service_name, service in config.get("services", {}).items():
 backend = (config.get("services", {}).get("backend") or {}).get("environment") or {}
 if isinstance(backend, list):
     backend = dict(item.split("=", 1) for item in backend if "=" in item)
-allowed = backend.get("ALLOWED_EMAILS", "")
-if not isinstance(allowed, str) or not re.fullmatch(r"[^\s,@*]+@[^\s,@*]+\.[^\s,@*]+", allowed):
-    print("FAIL ALLOWED_EMAILS must contain exactly one address", file=sys.stderr)
+# Sign-in lists are exactly the deploy address plus the fixed research login;
+# workspace creation stays with the deploy address alone.
+research = "research-runner@agents.grandin.invalid"
+address = r"[^\s,@*]+@[^\s,@*]+\.[^\s,@*]+"
+creator = backend.get("WORKSPACE_CREATION_ALLOWED_EMAILS", "")
+creator_ok = (isinstance(creator, str) and re.fullmatch(address, creator) is not None
+              and creator.lower() != research)
+if not creator_ok:
+    print("FAIL WORKSPACE_CREATION_ALLOWED_EMAILS must be exactly one address, not the research login", file=sys.stderr)
     failed = True
+for name in ("ALLOWED_EMAILS", "ACCESS_ALLOWED_EMAILS"):
+    value = backend.get(name, "")
+    if not (creator_ok and isinstance(value, str) and value == f"{creator},{research}"):
+        print(f"FAIL {name} must be the workspace-creation address followed by the research login", file=sys.stderr)
+        failed = True
 sys.exit(1 if failed else 0)
 '; then
   echo 'FAIL environment drift check' >&2
   exit 1
 fi
-echo 'OK: upstream settings reviewed, pinned settings verified, one allowed address'
+echo 'OK: upstream settings reviewed, pinned settings verified, sign-in allows one address plus the research login, workspace creation one address'

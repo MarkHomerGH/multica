@@ -32,7 +32,9 @@ services:
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
       APP_ENV: production
       MULTICA_DEV_VERIFICATION_CODE: ""
-      ACCESS_ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env}
+      # The deploy address plus one fixed, non-deliverable research-agent login
+      # (RFC 2606 .invalid; a plain member of one room, never a workspace creator).
+      ACCESS_ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env},research-runner@agents.grandin.invalid
       # A2 telemetry / analytics
       DO_NOT_TRACK: "1"
       ANALYTICS_DISABLED: "1"
@@ -86,9 +88,9 @@ services:
       GOOGLE_REDIRECT_URI: ""
       COOKIE_DOMAIN: ""
       MULTICA_TRUSTED_PROXIES: "127.0.0.1/32"
-      # A4 sign-in and signup door: one account only, no open signup or domains
+      # A4 sign-in and signup door: the deploy address plus the fixed research login, no open signup or domains
       ALLOW_SIGNUP: "false"
-      ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env},research-runner@agents.grandin.invalid
       ALLOWED_EMAIL_DOMAINS: ""
       DISABLE_WORKSPACE_CREATION: "true"
       # An empty allowlist lets every signed-in user create workspaces; Mark's email is a second lock behind the disable flag.
