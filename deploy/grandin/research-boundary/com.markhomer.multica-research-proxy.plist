@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The research wall proxy: the research agent's only way to the internet
+  (HTTPS to public addresses only). launchd starts it directly as
+  multica-research-proxy, an account other than multica-research. install.sh
+  substitutes __RESEARCH_PROXY_PORT__. The interpreter and the program are
+  root-owned (setup-research-account.sh); -s and -E keep the user site and
+  every PYTHON* variable out (not -I: the program imports its own modules
+  from its directory). KeepAlive is true: the proxy holds no limit, token or
+  state, so a restart weakens nothing, and while it is down the agent simply
+  has no web access; launchd waits ThrottleInterval seconds between restarts,
+  so a crash loop cannot spin. Its decisions go to egress.jsonl (destinations
+  only); launchd's own stdout/stderr for it go to the root-owned research log
+  directory, never into a directory the proxy account owns.
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.markhomer.multica-research-proxy</string>
+  <key>UserName</key><string>multica-research-proxy</string>
+  <key>GroupName</key><string>multica-research-proxy</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/multica-research-proxy/venv/bin/python</string>
+    <string>-s</string>
+    <string>-E</string>
+    <string>/usr/local/multica-research-proxy/app/research_proxy.py</string>
+    <string>--listen</string>
+    <string>127.0.0.1:__RESEARCH_PROXY_PORT__</string>
+    <string>--log</string>
+    <string>/Library/Logs/multica-research-proxy/egress.jsonl</string>
+  </array>
+  <key>WorkingDirectory</key><string>/var/empty</string>
+  <key>Umask</key><integer>23</integer>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Library/Logs/multica-research/proxy.out.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/multica-research/proxy.out.log</string>
+</dict></plist>

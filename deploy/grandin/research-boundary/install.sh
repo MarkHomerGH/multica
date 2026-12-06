@@ -1,19 +1,23 @@
 #!/bin/bash
 # Install the research agent's wall: Seatbelt profile, start step, LaunchDaemon,
-# and its own pf anchor. Never touches the multica-agent or Hazmat anchors.
+# the research wall proxy's LaunchDaemon, and its own pf anchor. Never touches
+# the multica-agent or Hazmat anchors.
 #
 #   bash install.sh --dry-run --proxy-port N
 #   sudo bash install.sh --proxy-port N
 #
-# Order: (1) preflight every source file, the account, its paths and the
-# launchd/pf prerequisites, changing nothing; it refuses to run while either
-# research job is loaded (run rollback.sh first), so a failed attempt never
-# stops a job it did not start; (2) open a receipt and an error
-# trap; every change is recorded in the receipt BEFORE it is made; (3) pf,
-# with a guarded reload (pf-guard.sh); (4) files and jobs; (5) verify both
-# jobs and the effective anchor rules; (6) write install-complete and only
-# then drop the trap. Any failure before (6) runs rollback.sh on this
-# attempt's receipt, which undoes exactly what the receipt recorded.
+# Order: (1) preflight every source file, both accounts, their paths and the
+# launchd/pf prerequisites, changing nothing; it refuses to run while any
+# research job (pf boot job, proxy, daemon) is loaded (run rollback.sh first),
+# so a failed attempt never stops a job it did not start; (2) open a receipt
+# and an error trap; every change is recorded in the receipt BEFORE it is
+# made; (3) pf, with a guarded reload (pf-guard.sh); (4) files and jobs: the
+# pf boot job, then the proxy (verified listening on 127.0.0.1 only, as its
+# own account), then the research daemon; (5) verify all three jobs, the
+# proxy listener and the effective anchor rules and table; (6) write
+# install-complete and only then drop the trap. Any failure before (6) runs
+# rollback.sh on this attempt's receipt, which undoes exactly what the
+# receipt recorded.
 set -euo pipefail
 set -o errtrace
 
@@ -53,7 +57,18 @@ TOKEN_FILE=$ROOT/etc/claude-token
 LOG_DIR=/Library/Logs/multica-research
 ANCHOR=multica-research
 ANCHOR_FILE=/etc/pf.anchors/$ANCHOR
-SOURCES=(pf.anchor multica-research.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" pf-guard.sh rollback.sh)
+PU=multica-research-proxy
+PROXY_ROOT=/usr/local/multica-research-proxy
+PROXY_APP=$PROXY_ROOT/app
+PROXY_PY=$PROXY_ROOT/venv/bin/python
+PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
+PROXY_LABEL=com.markhomer.multica-research-proxy
+PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
+PROXY_OUT_LOG=$LOG_DIR/proxy.out.log
+PROXY_LISTEN_WAIT=20
+PF_TABLE=research_proxy_private
+PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
+SOURCES=(pf.anchor multica-research.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist" pf-guard.sh proxy-listen.sh rollback.sh)
 
 say() { printf '+ %s\n' "$*"; }
 run() { say "$*"; if [[ $DRY -eq 0 ]]; then "$@"; fi; }
@@ -88,8 +103,8 @@ confirm_service_loaded() {
 }
 
 # Render the shipped files with this install's values. The proxy port goes
-# into the anchor, the profile and the start step; the account's Darwin temp
-# dir goes into the start step only.
+# into the anchor, the profile, the start step and the proxy plist; the
+# account's Darwin temp dir goes into the start step only.
 render() {
   local src=$1 dst=$2 tmpdir=${3:-}
   sed -e "s|__RESEARCH_PROXY_PORT__|$PROXY_PORT|g" \
@@ -98,25 +113,50 @@ render() {
   if [[ -n $tmpdir ]] && grep -q '__RESEARCH_TMP__' "$dst"; then echo "unsubstituted temp dir in $dst" >&2; return 1; fi
 }
 
+# The anchor's exact rule set, in pfctl's numeric rendering, in order: the
+# research account's two passes and two blocks, then the proxy account's
+# loopback listener pass, its block to the private table, its pass to 443 and
+# its two blocks. (The start step's readiness gate and proof-test.sh check
+# the same set; selftest.sh runs them against the same fixtures.)
+pf_expected_patterns() {
+  local r=$RESEARCH_UID p=$PROXY_UID st='( flags [^ ]+)?( keep state)?'
+  printf '%s\n' \
+    "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port 8080 user $r$st\$" \
+    "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $r$st\$" \
+    "^block return out quick proto tcp( all)? user $r\$" \
+    "^block return out quick proto udp( all)? user $r\$" \
+    "^pass in quick on lo0 (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $p$st\$" \
+    "^block return out quick proto tcp from any to <$PF_TABLE> user $p\$" \
+    "^pass out quick proto tcp from any to any port 443 user $p$st\$" \
+    "^block return out quick proto tcp( all)? user $p\$" \
+    "^block return out quick proto udp( all)? user $p\$"
+}
+# verify_pf_rules FILE [nv]: FILE holds `pfctl -a multica-research -sr`, or
+# with "nv" the `pfctl -nvf` self-test output (its anchor reference and table
+# definition lines are skipped). Every remaining line must match the expected
+# rule at the same position, and there must be exactly as many.
 verify_pf_rules() {
-  local rules=$1 normalized
+  local rules=$1 mode=${2:-} normalized want=() got=() i
   normalized=$(sed -E 's/[[:space:]]*=[[:space:]]*/ /g' "$rules") || return 1
-  local port
-  for port in 8080 "$PROXY_PORT"; do
-    grep -Eq "pass out quick.*proto tcp.*127[.]0[.]0[.]1.*port[[:space:]]+$port([^[:digit:]]|$).*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)" <<< "$normalized" || {
-      echo "missing TCP $port pass rule" >&2; return 1;
-    }
-  done
-  local protocol
-  for protocol in tcp udp; do
-    grep -Eq "block return out quick.*proto.*$protocol.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)" <<< "$normalized" || {
-      echo "missing $protocol block rule" >&2; return 1;
-    }
-  done
-  # Nothing in this anchor may name another user.
-  if grep -E 'user' <<< "$normalized" | grep -Evq "user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"; then
-    echo 'anchor has a rule for another user' >&2; return 1
+  if [[ $mode == nv ]]; then
+    normalized=$(grep -Ev "^anchor \"$ANCHOR\" all\$|^table <$PF_TABLE> " <<< "$normalized" || true)
   fi
+  while IFS= read -r i; do want+=("$i"); done < <(pf_expected_patterns)
+  while IFS= read -r i; do [[ -z ${i//[[:space:]]/} ]] || got+=("$i"); done <<< "$normalized"
+  if [[ ${#got[@]} -ne ${#want[@]} ]]; then
+    echo "anchor has ${#got[@]} rules; expected exactly ${#want[@]}" >&2; return 1
+  fi
+  for ((i = 0; i < ${#want[@]}; i++)); do
+    grep -Eq -- "${want[$i]}" <<< "${got[$i]}" || { echo "anchor rule $((i + 1)) is not the expected one: ${got[$i]}" >&2; return 1; }
+  done
+}
+# verify_pf_table FILE: one table entry per line (`pfctl -t ... -T show`
+# indents them); the set must be exactly PF_PRIVATE_NETS.
+verify_pf_table() {
+  local got want
+  got=$(awk 'NF { print $1 }' "$1" | sort | tr '\n' ' ')
+  want=$(tr ' ' '\n' <<< "$PF_PRIVATE_NETS" | sort | tr '\n' ' ')
+  [[ -n $got && $got == "$want" ]] || { echo "table <$PF_TABLE> is not exactly: $PF_PRIVATE_NETS" >&2; return 1; }
 }
 
 # ---------------------------------------------------------------------------
@@ -138,11 +178,14 @@ preflight() {
   for f in "${SOURCES[@]}"; do
     [[ -f $HERE/$f && -r $HERE/$f && ! -L $HERE/$f ]] || preflight_fail "source file missing or a symlink: $HERE/$f"
   done
-  for f in "$LABEL.plist" "$BOOT_LABEL.plist"; do
+  for f in "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist"; do
     plutil -lint "$HERE/$f" >/dev/null || preflight_fail "plist does not lint: $f"
   done
   bash -n "$HERE/rollback.sh" || preflight_fail 'rollback.sh does not parse'
   bash -n "$HERE/pf-guard.sh" || preflight_fail 'pf-guard.sh does not parse'
+  bash -n "$HERE/proxy-listen.sh" || preflight_fail 'proxy-listen.sh does not parse'
+  # shellcheck source=proxy-listen.sh
+  source "$HERE/proxy-listen.sh"
 
   # Account and its paths (setup-research-account.sh ran).
   RESEARCH_UID=$(id -u $U 2>/dev/null) || preflight_fail "account $U missing; run setup-research-account.sh"
@@ -162,11 +205,25 @@ preflight() {
   root_owned_not_writable /usr/bin/python3 || preflight_fail '/usr/bin/python3 missing or not root-owned'
   root_owned_not_writable /usr/bin/sandbox-exec || preflight_fail '/usr/bin/sandbox-exec missing'
 
+  # The proxy account and its root-owned program and interpreter
+  # (setup-research-account.sh ran with the proxy/ folder staged).
+  PROXY_UID=$(id -u $PU 2>/dev/null) || preflight_fail "account $PU missing; run setup-research-account.sh"
+  [[ $PROXY_UID =~ ^[0-9]+$ && $PROXY_UID -ne 0 && $PROXY_UID -ne $RESEARCH_UID ]] || preflight_fail "account $PU has an invalid uid"
+  [[ $(id -gn $PU 2>/dev/null) == "$PU" ]] || preflight_fail "account $PU must have its own primary group $PU"
+  for f in "$PROXY_ROOT" "$PROXY_ROOT/venv" "$PROXY_ROOT/venv/bin" "$PROXY_PY" "$PROXY_APP" \
+           "$PROXY_APP/research_proxy.py" "$PROXY_APP/open_web.py" "$PROXY_APP/egress_vendor" \
+           "$PROXY_APP/egress_vendor/__init__.py" "$PROXY_APP/egress_vendor/tunnel_core.py"; do
+    root_owned_not_writable "$f" || preflight_fail "$f missing, a symlink, not root-owned or group/other-writable (run setup-research-account.sh)"
+  done
+  [[ -x $PROXY_PY ]] || preflight_fail "$PROXY_PY is not executable"
+  [[ -d $PROXY_LOG_DIR && ! -L $PROXY_LOG_DIR && $(stat -f '%Su:%Sg %Lp' "$PROXY_LOG_DIR") == "$PU:$PU 750" ]] \
+    || preflight_fail "$PROXY_LOG_DIR must be a directory $PU:$PU 0750"
+
   # launchd and pf prerequisites.
   [[ -x /bin/launchctl && -x /sbin/pfctl ]] || preflight_fail 'launchctl or pfctl missing'
   # No reinstall over loaded jobs: install never boots out a job it did not
   # bootstrap, so a failed attempt cannot leave a running wall stopped.
-  for f in "$BOOT_LABEL" "$LABEL"; do
+  for f in "$BOOT_LABEL" "$PROXY_LABEL" "$LABEL"; do
     if service_loaded "$f"; then
       preflight_fail "system/$f is loaded; run 'sudo bash $HERE/rollback.sh' first (stops the research wall), then install.sh again"
     fi
@@ -179,22 +236,28 @@ preflight() {
   fi
 
   # Render, then parse the rendered anchor against a temporary main pf.conf
-  # and run the real verifier on pfctl's numeric-UID rendering.
+  # and run the real verifiers on pfctl's numeric-UID rendering.
   render "$HERE/pf.anchor" "$WORK/pf.anchor" || preflight_fail 'render pf.anchor'
   render "$HERE/multica-research.sb" "$WORK/multica-research.sb" || preflight_fail 'render profile'
+  render "$HERE/$PROXY_LABEL.plist" "$WORK/$PROXY_LABEL.plist" || preflight_fail 'render proxy plist'
+  plutil -lint "$WORK/$PROXY_LABEL.plist" >/dev/null || preflight_fail 'rendered proxy plist does not lint'
   printf 'anchor "%s"\nload anchor "%s" from "%s"\n' "$ANCHOR" "$ANCHOR" "$WORK/pf.anchor" > "$WORK/main.conf"
   /sbin/pfctl -nvf "$WORK/main.conf" > "$WORK/rules.txt" || { echo 'pf self-test: FAIL (parse)' >&2; exit 1; }
-  verify_pf_rules "$WORK/rules.txt" || { echo 'pf self-test: FAIL (rules)' >&2; exit 1; }
+  verify_pf_rules "$WORK/rules.txt" nv || { echo 'pf self-test: FAIL (rules)' >&2; exit 1; }
+  sed -n "s/^table <$PF_TABLE> const { \(.*\) }\$/\1/p" "$WORK/rules.txt" | tr ' ' '\n' > "$WORK/table.txt"
+  verify_pf_table "$WORK/table.txt" || { echo 'pf self-test: FAIL (table)' >&2; exit 1; }
   echo 'pf self-test: PASS'
 
   if [[ $DRY -eq 0 ]]; then
     /sbin/pfctl -nf /etc/pf.conf >/dev/null || preflight_fail 'current /etc/pf.conf does not parse'
+    [[ -z $(proxy_listeners "$PROXY_PORT") ]] \
+      || preflight_fail "something already listens on TCP port $PROXY_PORT; choose another --proxy-port or stop it"
     RESEARCH_TMP=$(sudo -u $U /usr/bin/getconf DARWIN_USER_TEMP_DIR) || preflight_fail 'no Darwin temp dir for the account'
     RESEARCH_TMP=$(cd "$RESEARCH_TMP" && pwd -P) || preflight_fail 'account temp dir unreachable'
     [[ $RESEARCH_TMP =~ ^/private/var/folders/[A-Za-z0-9_./-]+$ ]] || preflight_fail 'invalid research temp directory'
     render "$HERE/start-research-daemon.sh" "$WORK/start-research-daemon.sh" "$RESEARCH_TMP" || preflight_fail 'render start step'
   else
-    say "skip: account temp dir lookup needs root; start step rendered with a sample path for the syntax check"
+    say "skip: proxy port and account temp dir lookups need root; start step rendered with a sample path for the syntax check"
     render "$HERE/start-research-daemon.sh" "$WORK/start-research-daemon.sh" /private/var/folders/xx/yy/T || preflight_fail 'render start step'
   fi
   bash -n "$WORK/start-research-daemon.sh" || preflight_fail 'rendered start step does not parse'
@@ -242,6 +305,11 @@ if [[ $DRY -eq 0 ]]; then printf '%s\n' "$PROXY_PORT" > "$RECEIPT/proxy-port.txt
 say "launchctl print system/$LABEL > $RECEIPT/daemon-before.txt"
 if [[ $DRY -eq 0 ]]; then
   launchctl print "system/$LABEL" > "$RECEIPT/daemon-before.txt" 2>&1 || true
+  # The proxy program's recorded interpreter version and file hashes (written
+  # by setup-research-account.sh), for review.
+  for f in python-version.txt app.sha256; do
+    if [[ -f $PROXY_ROOT/$f ]]; then cp -p "$PROXY_ROOT/$f" "$RECEIPT/proxy-$f"; fi
+  done
 fi
 mark install-started
 if [[ $DRY -eq 0 ]]; then
@@ -302,11 +370,14 @@ if [[ $DRY -eq 0 ]]; then
   fi
 fi
 capture "$RECEIPT/pf-enable-token.txt" pfctl -E
-say "pfctl -a $ANCHOR -sr > $RECEIPT/multica-research-rules.txt"
+say "pfctl -a $ANCHOR -sr > $RECEIPT/multica-research-rules.txt; pfctl -a $ANCHOR -t $PF_TABLE -T show > $RECEIPT/multica-research-table.txt"
 if [[ $DRY -eq 0 ]]; then
   pfctl -a "$ANCHOR" -sr > "$RECEIPT/multica-research-rules.txt" 2>&1
   cat "$RECEIPT/multica-research-rules.txt"
   verify_pf_rules "$RECEIPT/multica-research-rules.txt" || fail_install 'research anchor rules do not verify'
+  pfctl -a "$ANCHOR" -t "$PF_TABLE" -T show > "$RECEIPT/multica-research-table.txt" 2>/dev/null \
+    || fail_install "cannot read table <$PF_TABLE> in the research anchor"
+  verify_pf_table "$RECEIPT/multica-research-table.txt" || fail_install 'research anchor private table does not verify'
   pfctl -a multica-agent -sr > "$RECEIPT/multica-agent-rules-after.txt" 2>&1 || true
   cmp -s "$RECEIPT/multica-agent-rules-before.txt" "$RECEIPT/multica-agent-rules-after.txt" \
     || fail_install 'multica-agent anchor rules changed during this install'
@@ -330,21 +401,46 @@ install_file() {
 install_file "$WORK/multica-research.sb" "$PROFILE" 0644
 run install -d -o $U -g $U -m 0700 $H/multica_workspaces $H/.multica $H/.claude $H/.cache $H/.t
 run install -d -o root -g wheel -m 0755 "$LOG_DIR"
+# launchd's stdout/stderr for the proxy job: a proxy-owned file inside the
+# root-owned log dir, so whichever identity launchd opens it as can append,
+# and the proxy account can never swap it for a symlink.
+say "create $PROXY_OUT_LOG as $PU:$PU 0640 if absent"
+if [[ $DRY -eq 0 ]]; then
+  [[ -e $PROXY_OUT_LOG ]] || install -o $PU -g $PU -m 0640 /dev/null "$PROXY_OUT_LOG"
+  [[ -f $PROXY_OUT_LOG && ! -L $PROXY_OUT_LOG ]] || fail_install "$PROXY_OUT_LOG is not a regular file"
+  chown $PU:$PU "$PROXY_OUT_LOG"
+  chmod 0640 "$PROXY_OUT_LOG"
+fi
 
-# Start step, daemon plist and the pf boot job (enables pf and loads only
-# this anchor at boot; see README "pf at boot").
+# Start step, daemon plist, the pf boot job (enables pf and loads only this
+# anchor at boot; see README "pf at boot") and the proxy plist.
 if [[ $DRY -eq 0 ]]; then
   printf '%s\n' "$RESEARCH_TMP" > "$RECEIPT/research-temp-dir.txt"
   cp "$WORK/start-research-daemon.sh" "$RECEIPT/start-research-daemon.sh"
+  cp "$WORK/$PROXY_LABEL.plist" "$RECEIPT/$PROXY_LABEL.plist.rendered"
 fi
 install_file "$WORK/start-research-daemon.sh" "$START" 0755
 install_file "$HERE/$LABEL.plist" "$DAEMON_PLIST" 0644
 install_file "$HERE/$BOOT_LABEL.plist" "$BOOT_PLIST" 0644
+install_file "$WORK/$PROXY_LABEL.plist" "$PROXY_PLIST" 0644
 
 require_not_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL is loaded"
 mark boot-job-bootstrapped
 run launchctl bootstrap system "$BOOT_PLIST"
 confirm_service_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL not loaded"
+
+# The proxy, before the research daemon: it must listen on 127.0.0.1 only,
+# as its own account, before the agent can use it.
+require_not_loaded "$PROXY_LABEL" || fail_install "system/$PROXY_LABEL is loaded"
+mark proxy-job-bootstrapped
+run launchctl bootstrap system "$PROXY_PLIST"
+confirm_service_loaded "$PROXY_LABEL" || fail_install "system/$PROXY_LABEL not loaded"
+say "wait up to ${PROXY_LISTEN_WAIT}s: every listener on TCP $PROXY_PORT is 127.0.0.1:$PROXY_PORT owned by $PU (lsof)"
+if [[ $DRY -eq 0 ]]; then
+  PROXY_STATE=$(proxy_wait_listening "$PROXY_PORT" "$PROXY_UID" "$PROXY_LISTEN_WAIT") \
+    || fail_install "proxy not listening on 127.0.0.1:$PROXY_PORT only as $PU ($PROXY_STATE); see $PROXY_OUT_LOG"
+  echo "proxy: listening on 127.0.0.1:$PROXY_PORT only, as $PU"
+fi
 
 # Start the research daemon. Record log positions first: the proof checks
 # only bytes written after this point. The start step itself stops every
@@ -365,13 +461,25 @@ run launchctl bootstrap system "$DAEMON_PLIST"
 # (5) Verify the end state before calling the install complete.
 # ---------------------------------------------------------------------------
 confirm_service_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL not loaded"
+confirm_service_loaded "$PROXY_LABEL" || fail_install "system/$PROXY_LABEL not loaded"
 confirm_service_loaded "$LABEL" || fail_install "system/$LABEL not loaded"
-say 'verify effective pf: enabled, main ruleset references the anchor, anchor rules verify'
+say 'verify the proxy: still listening on 127.0.0.1 only, and its job process runs as the proxy account'
+if [[ $DRY -eq 0 ]]; then
+  PROXY_STATE=$(proxy_listen_state "$PROXY_PORT" "$PROXY_UID") \
+    || fail_install "proxy listener changed: $PROXY_STATE"
+  PROXY_PID=$(launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+  [[ $PROXY_PID =~ ^[0-9]+$ && $(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') == "$PROXY_UID" ]] \
+    || fail_install "the proxy job's process does not run as $PU"
+fi
+say 'verify effective pf: enabled, main ruleset references the anchor, anchor rules and private table verify'
 if [[ $DRY -eq 0 ]]; then
   pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || fail_install 'pf is not enabled'
   pfctl -sr 2>/dev/null | grep -Fq "anchor \"$ANCHOR\"" || fail_install 'main ruleset does not reference the multica-research anchor'
   pfctl -a "$ANCHOR" -sr > "$RECEIPT/multica-research-rules-final.txt" 2>&1 || fail_install 'cannot read the research anchor'
   verify_pf_rules "$RECEIPT/multica-research-rules-final.txt" || fail_install 'effective research anchor rules do not verify'
+  pfctl -a "$ANCHOR" -t "$PF_TABLE" -T show > "$RECEIPT/multica-research-table-final.txt" 2>/dev/null \
+    || fail_install "cannot read table <$PF_TABLE> in the research anchor"
+  verify_pf_table "$RECEIPT/multica-research-table-final.txt" || fail_install 'effective private table does not verify'
 fi
 
 # ---------------------------------------------------------------------------

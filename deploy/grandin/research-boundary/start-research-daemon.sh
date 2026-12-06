@@ -10,9 +10,11 @@
 #      wait, refuses to start if any survive), so no leftover or hidden
 #      daemon or task outlives a restart;
 #   3. waits (at most 60 s) for the pf wall: pf enabled, the main ruleset
-#      referencing the multica-research anchor, and that anchor holding
-#      exactly the research rules for this proxy port and the account's uid;
-#      if it never appears, logs one line and exits non-zero (no daemon);
+#      referencing the multica-research anchor, that anchor holding exactly
+#      the research and proxy rules for this proxy port and the two accounts'
+#      uids, in order, and its private-address table holding exactly the
+#      shipped networks; if it never appears, logs one line and exits
+#      non-zero (no daemon);
 #   4. reads the Claude token from the root-owned token file into the
 #      environment (never argv, never logged);
 #   5. drops to multica-research (setgroups, setgid, setuid; verified
@@ -25,6 +27,7 @@ set +x
 umask 077
 
 U=multica-research
+PROXY_U=multica-research-proxy
 H=/Users/$U
 ROOT=/usr/local/multica-research
 BIN=$ROOT/bin
@@ -157,7 +160,8 @@ fi
 # survives a restart: SIGKILL everything owned by the account (real or
 # effective uid), repeat until none remain (bounded, about 10 s), and refuse
 # to start if any is left. Only counts are logged. Runs before the token is
-# read, so these helpers never carry it in their environment.
+# read, so these helpers never carry it in their environment. The proxy runs
+# as its own account and is never touched here.
 count_account_procs() {
   { /usr/bin/pgrep -u "$U" || true; /usr/bin/pgrep -U "$U" || true; } 2>/dev/null \
     | /usr/bin/sort -u | /usr/bin/wc -l | /usr/bin/tr -d ' '
@@ -177,48 +181,69 @@ log "leftover $U processes before start: $FOUND found, $LEFT remaining after SIG
 # At boot this job and the pf jobs (com.apple.pfctl loads /etc/pf.conf, the
 # research boot job enables pf and loads the anchor) run in no fixed order.
 # The daemon starts only once pfctl (root, kernel state) shows: pf enabled;
-# the main ruleset's `anchor "multica-research"` reference; and in that
-# anchor exactly the shipped two rules as pfctl expands them (a pass per
-# allowed port, 8080 and the proxy port, and a block per protocol), all for
-# the account's uid. KeepAlive is false, so a timeout leaves the daemon down
-# until a restart; the bridge's runner-offline Desk card reports it.
-# pf_wall_ready UID: 0 when ready; sets PF_ENABLED, PF_REFERENCED, PF_RULES.
+# the main ruleset's `anchor "multica-research"` reference; in that anchor
+# exactly the shipped rules as pfctl expands them, in this order (PF_SLOTS):
+# the research account's pass to 8080 and to the proxy port and its TCP and
+# UDP blocks, then the proxy account's loopback listener pass, its block to
+# the private table, its pass to port 443 and its TCP and UDP blocks; and the
+# private table holding exactly PF_PRIVATE_NETS. KeepAlive is false, so a
+# timeout leaves the daemon down until a restart; the bridge's runner-offline
+# Desk card reports it.
+PF_SLOTS='research-8080 research-proxy research-block-tcp research-block-udp proxy-listener proxy-private-block proxy-443 proxy-block-tcp proxy-block-udp'
+PF_TABLE=research_proxy_private
+PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
+# pf_anchor_slots UID PROXY_UID: reads `pfctl -a multica-research -sr` on
+# stdin and prints one slot name per rule, in order ("other" for any rule
+# that is not exactly one of the shipped ones for these uids).
+pf_anchor_slots() {
+  local uid=$1 puid=$2 line slot
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    line=$(/usr/bin/sed -E 's/[[:space:]]*=[[:space:]]*/ /g' <<< "$line")
+    slot=other
+    if [[ $line =~ ^pass\ out\ quick\ (inet\ )?proto\ tcp\ from\ any\ to\ 127\.0\.0\.1\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
+      if [[ ${BASH_REMATCH[3]} == "$uid" && ${BASH_REMATCH[2]} == 8080 ]]; then slot=research-8080; fi
+      if [[ ${BASH_REMATCH[3]} == "$uid" && ${BASH_REMATCH[2]} == "$PROXY_PORT" ]]; then slot=research-proxy; fi
+    elif [[ $line =~ ^block\ return\ out\ quick\ proto\ (tcp|udp)(\ all)?\ user\ ([0-9]+)$ ]]; then
+      if [[ ${BASH_REMATCH[3]} == "$uid" ]]; then slot=research-block-${BASH_REMATCH[1]}; fi
+      if [[ ${BASH_REMATCH[3]} == "$puid" ]]; then slot=proxy-block-${BASH_REMATCH[1]}; fi
+    elif [[ $line =~ ^pass\ in\ quick\ on\ lo0\ (inet\ )?proto\ tcp\ from\ any\ to\ 127\.0\.0\.1\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
+      if [[ ${BASH_REMATCH[3]} == "$puid" && ${BASH_REMATCH[2]} == "$PROXY_PORT" ]]; then slot=proxy-listener; fi
+    elif [[ $line =~ ^block\ return\ out\ quick\ proto\ tcp\ from\ any\ to\ \<([a-z_]+)\>\ user\ ([0-9]+)$ ]]; then
+      if [[ ${BASH_REMATCH[1]} == "$PF_TABLE" && ${BASH_REMATCH[2]} == "$puid" ]]; then slot=proxy-private-block; fi
+    elif [[ $line =~ ^pass\ out\ quick\ proto\ tcp\ from\ any\ to\ any\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
+      if [[ ${BASH_REMATCH[1]} == 443 && ${BASH_REMATCH[2]} == "$puid" ]]; then slot=proxy-443; fi
+    fi
+    printf '%s\n' "$slot"
+  done
+}
+# pf_wall_ready UID PROXY_UID: 0 when ready; sets PF_ENABLED, PF_REFERENCED,
+# PF_RULES and PF_NETS.
 pf_wall_ready() {
-  local uid=$1 info main rules line slot pass8080=0 passproxy=0 blocktcp=0 blockudp=0 other=0
-  PF_ENABLED=no PF_REFERENCED=no PF_RULES=no
+  local uid=$1 puid=$2 info main rules table slots nets want
+  PF_ENABLED=no PF_REFERENCED=no PF_RULES=no PF_NETS=no
   # Whole outputs first, then match (no early-exit grep on a pipe under pipefail).
   info=$("$PFCTL" -s info 2>/dev/null) || info=''
   main=$("$PFCTL" -sr 2>/dev/null) || main=''
   rules=$("$PFCTL" -a "$PF_ANCHOR" -sr 2>/dev/null) || rules=''
+  table=$("$PFCTL" -a "$PF_ANCHOR" -t "$PF_TABLE" -T show 2>/dev/null) || table=''
   if /usr/bin/grep -Eq '^Status: Enabled( |$)' <<< "$info"; then PF_ENABLED=yes; fi
   if /usr/bin/grep -Eq "^anchor \"$PF_ANCHOR\"( |\$)" <<< "$main"; then PF_REFERENCED=yes; fi
-  rules=$(/usr/bin/sed -E 's/[[:space:]]*=[[:space:]]*/ /g' <<< "$rules")
-  while IFS= read -r line; do
-    [[ -n $line ]] || continue
-    slot=other
-    if [[ $line =~ ^pass\ out\ quick\ (inet\ )?proto\ tcp\ from\ any\ to\ 127\.0\.0\.1\ port\ ([0-9]+)\ user\ ([0-9]+)(\ flags\ [^\ ]+)?(\ keep\ state)?$ ]]; then
-      if [[ ${BASH_REMATCH[3]} == "$uid" && ${BASH_REMATCH[2]} == 8080 ]]; then slot=pass8080; fi
-      if [[ ${BASH_REMATCH[3]} == "$uid" && ${BASH_REMATCH[2]} == "$PROXY_PORT" ]]; then slot=passproxy; fi
-    elif [[ $line =~ ^block\ return\ out\ quick\ proto\ (tcp|udp)(\ all)?\ user\ ([0-9]+)$ && ${BASH_REMATCH[3]} == "$uid" ]]; then
-      slot=block${BASH_REMATCH[1]}
-    fi
-    case $slot in
-      pass8080) pass8080=$((pass8080 + 1)) ;;
-      passproxy) passproxy=$((passproxy + 1)) ;;
-      blocktcp) blocktcp=$((blocktcp + 1)) ;;
-      blockudp) blockudp=$((blockudp + 1)) ;;
-      *) other=$((other + 1)) ;;
-    esac
-  done <<< "$rules"
-  if [[ $pass8080$passproxy$blocktcp$blockudp$other == 11110 ]]; then PF_RULES=yes; fi
-  [[ $PF_ENABLED == yes && $PF_REFERENCED == yes && $PF_RULES == yes ]]
+  slots=$(pf_anchor_slots "$uid" "$puid" <<< "$rules" | /usr/bin/tr '\n' ' ')
+  if [[ $slots == "$PF_SLOTS " ]]; then PF_RULES=yes; fi
+  nets=$(/usr/bin/awk 'NF { print $1 }' <<< "$table" | /usr/bin/sort | /usr/bin/tr '\n' ' ')
+  want=$(/usr/bin/tr ' ' '\n' <<< "$PF_PRIVATE_NETS" | /usr/bin/sort | /usr/bin/tr '\n' ' ')
+  if [[ -n $nets && $nets == "$want" ]]; then PF_NETS=yes; fi
+  [[ $PF_ENABLED == yes && $PF_REFERENCED == yes && $PF_RULES == yes && $PF_NETS == yes ]]
 }
 RESEARCH_UID=$(/usr/bin/id -u "$U") || die "account $U missing"
 [[ $RESEARCH_UID =~ ^[0-9]+$ && $RESEARCH_UID -ne 0 ]] || die "account $U has an invalid uid"
+PROXY_UID=$(/usr/bin/id -u "$PROXY_U") || die "account $PROXY_U missing (setup-research-account.sh creates it)"
+[[ $PROXY_UID =~ ^[0-9]+$ && $PROXY_UID -ne 0 && $PROXY_UID -ne $RESEARCH_UID ]] || die "account $PROXY_U has an invalid uid"
 PF_WAITED=0
-until pf_wall_ready "$RESEARCH_UID"; do
+until pf_wall_ready "$RESEARCH_UID" "$PROXY_UID"; do
   if (( PF_WAITED >= PF_WAIT_SECONDS )); then
-    die "pf wall not ready after ${PF_WAIT_SECONDS}s (pf enabled: $PF_ENABLED; main ruleset references $PF_ANCHOR: $PF_REFERENCED; research rules as expected: $PF_RULES)"
+    die "pf wall not ready after ${PF_WAIT_SECONDS}s (pf enabled: $PF_ENABLED; main ruleset references $PF_ANCHOR: $PF_REFERENCED; research and proxy rules as expected: $PF_RULES; private table as expected: $PF_NETS)"
   fi
   /bin/sleep "$PF_POLL_SECONDS"
   PF_WAITED=$((PF_WAITED + PF_POLL_SECONDS))

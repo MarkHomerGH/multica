@@ -1,8 +1,9 @@
 #!/bin/bash
-# Remove the research agent's wall and stop its daemon. Removes only this
-# boundary's files and its own pf.conf stanza; never touches the multica-agent
-# or Hazmat anchors, the account, its binaries or its token. The research
-# daemon never runs without its wall, so it is stopped, not restored.
+# Remove the research agent's wall and stop its daemon and its proxy. Removes
+# only this boundary's files and its own pf.conf stanza; never touches the
+# multica-agent or Hazmat anchors, the two accounts, the binaries, the proxy
+# program or the token. The research daemon never runs without its wall, so
+# it is stopped, not restored.
 #
 #   bash rollback.sh --dry-run [--receipt RECEIPT_DIR]
 #   sudo bash rollback.sh [--receipt RECEIPT_DIR]
@@ -47,6 +48,8 @@ LABEL=com.markhomer.multica-research-daemon
 DAEMON_PLIST=/Library/LaunchDaemons/$LABEL.plist
 BOOT_LABEL=com.markhomer.pf-multica-research
 BOOT_PLIST=/Library/LaunchDaemons/$BOOT_LABEL.plist
+PROXY_LABEL=com.markhomer.multica-research-proxy
+PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
 PROFILE=/usr/local/multica-research/multica-research.sb
 START=/usr/local/multica-research/bin/start-research-daemon.sh
 ANCHOR=multica-research
@@ -138,7 +141,7 @@ guarded_reload() {
   [[ $DRY -eq 0 ]] || return 0
   if ! pf_guarded_reload "$RB" rollback_pf_restore; then
     echo "rollback stopped: pf drift or reload failure; /etc/pf.conf and the anchor file are back as they were before this rollback" >&2
-    echo "the research daemon stays stopped; resolve the drift above, then re-run rollback.sh --receipt $RECEIPT" >&2
+    echo "the research daemon and proxy stay stopped; resolve the drift above, then re-run rollback.sh --receipt $RECEIPT" >&2
     exit 1
   fi
   # Also against the snapshot taken before this rollback changed pf.conf.
@@ -152,6 +155,10 @@ guarded_reload() {
 flush_research_anchor() {
   # Only after the main ruleset no longer references the anchor.
   run /sbin/pfctl -a "$ANCHOR" -F rules
+  # The proxy's private-address table is not persist, so it goes with the
+  # rules that used it; this only makes sure.
+  say "pfctl -a $ANCHOR -F Tables (already gone tolerated)"
+  if [[ $DRY -eq 0 ]]; then /sbin/pfctl -a "$ANCHOR" -F Tables >/dev/null 2>&1 || true; fi
   say "pfctl -a $ANCHOR -sr (must be empty)"
   if [[ $DRY -eq 0 && -n $(/sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null) ]]; then
     echo 'multica-research anchor still has rules after reload' >&2; exit 1
@@ -159,10 +166,14 @@ flush_research_anchor() {
 }
 
 if [[ $MODE == complete ]]; then
-  # Stop the daemon first, then remove its start step, profile and plist.
+  # Stop the daemon first, then the proxy (with the agent stopped nothing
+  # needs it), then remove their files.
   say "launchctl bootout system/$LABEL (not-loaded tolerated)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
   run rm -f "$DAEMON_PLIST" "$START" "$PROFILE"
+  say "launchctl bootout system/$PROXY_LABEL (not-loaded tolerated)"
+  if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$PROXY_LABEL" 2>/dev/null || true; fi
+  run rm -f "$PROXY_PLIST"
   say "launchctl bootout system/$BOOT_LABEL (not-loaded tolerated)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$BOOT_LABEL" 2>/dev/null || true; fi
   run rm -f "$BOOT_PLIST"
@@ -181,8 +192,8 @@ if [[ $MODE == complete ]]; then
     remove) run rm -f "$ANCHOR_FILE" ;;
   esac
   if [[ $DRY -eq 0 ]]; then : > "$RECEIPT/rolled-back"; fi
-  echo "research daemon stopped and its wall removed (receipt $RECEIPT); pf remains enabled"
-  echo "the account, binaries and token file remain; re-run install.sh to restore the wall"
+  echo "research daemon and proxy stopped and their wall removed (receipt $RECEIPT); pf remains enabled"
+  echo "the two accounts, binaries, proxy program and token file remain; re-run install.sh to restore the wall"
   exit 0
 fi
 
@@ -190,6 +201,10 @@ fi
 if has daemon-job-bootstrapped; then
   say "launchctl bootout system/$LABEL (this attempt bootstrapped it)"
   if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$LABEL" 2>/dev/null || true; fi
+fi
+if has proxy-job-bootstrapped; then
+  say "launchctl bootout system/$PROXY_LABEL (this attempt bootstrapped it)"
+  if [[ $DRY -eq 0 ]]; then launchctl bootout "system/$PROXY_LABEL" 2>/dev/null || true; fi
 fi
 if has boot-job-bootstrapped; then
   say "launchctl bootout system/$BOOT_LABEL (this attempt bootstrapped it)"
@@ -201,7 +216,7 @@ if has files-installed.txt; then
   FILES=()
   while IFS= read -r dest; do
     case $dest in
-      "$PROFILE"|"$START"|"$DAEMON_PLIST"|"$BOOT_PLIST") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
+      "$PROFILE"|"$START"|"$DAEMON_PLIST"|"$BOOT_PLIST"|"$PROXY_PLIST") FILES=("$dest" "${FILES[@]+"${FILES[@]}"}") ;;
       *) echo "ignoring unexpected path in files-installed.txt: $dest" >&2 ;;
     esac
   done < "$RECEIPT/files-installed.txt"
@@ -252,4 +267,7 @@ if has daemon-job-bootstrapped; then
 else
   echo 'research daemon: left as it was before this attempt (install never stops a loaded job)'
 fi
-echo 'directories install.sh created (account state dirs, the start log dir) remain; they hold no wall state'
+if has proxy-job-bootstrapped; then
+  echo 'research proxy: stopped (this attempt had started it)'
+fi
+echo 'directories install.sh created (account state dirs, the start log dir) and the proxy launchd log remain; they hold no wall state'

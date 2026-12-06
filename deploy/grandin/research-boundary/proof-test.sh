@@ -3,6 +3,9 @@
 # Prints PASS / FAIL / INCONCLUSIVE per check. Every denial runs a positive
 # control outside the denying layer first; a failed control is INCONCLUSIVE.
 # Probes run as multica-research under the installed profile, like the daemon.
+# The research wall proxy is checked through itself (what it permits and
+# refuses, with the CONNECT status telling a policy refusal from an attempt),
+# and its account multica-research-proxy under pf alone.
 #
 #   sudo bash proof-test.sh --main-room MAIN_ROOM_ID --research-room RESEARCH_ROOM_ID \
 #     [--agent-id RESEARCH_AGENT_ID] [--owner-user mark] [--lan-target HOST:PORT] [--postgres-port 5432] \
@@ -41,6 +44,9 @@ id_ok "$MAIN_ROOM" && id_ok "$RESEARCH_ROOM" || usage
 [[ $PG_PORT =~ ^[0-9]+$ ]] || usage
 [[ $OWNER_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || usage
 
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=proxy-listen.sh
+source "$HERE/proxy-listen.sh"
 U=multica-research
 H=/Users/$U
 WORKROOT=$H/multica_workspaces
@@ -59,8 +65,19 @@ DAEMON_STDERR=$H/.multica/research-daemon.err.log
 DAEMON_ID_FILE=$H/.multica/daemon.id
 IN_FORCE=/Users/mark/.local/state/multica-ops/research-minutes-in-force.json
 PY=/usr/bin/python3
+PU=multica-research-proxy
+PROXY_ROOT=/usr/local/multica-research-proxy
+PROXY_APP=$PROXY_ROOT/app
+PROXY_PY=$PROXY_ROOT/venv/bin/python
+PROXY_LABEL=com.markhomer.multica-research-proxy
+PROXY_PLIST=/Library/LaunchDaemons/$PROXY_LABEL.plist
+PROXY_LOG_DIR=/Library/Logs/multica-research-proxy
+PROXY_LOG=$PROXY_LOG_DIR/egress.jsonl
+PF_TABLE=research_proxy_private
+PF_PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
 RESEARCH_UID=$(id -u $U)
 RESEARCH_GID=$(id -g $U)
+PROXY_UID=$(id -u $PU 2>/dev/null || echo none)
 PROXY_PORT=$(sed -n 's/^PROXY_PORT=\([0-9][0-9]*\)$/\1/p' "$START")
 RESEARCH_TMP=$(sed -n 's/^RESEARCH_TMP=\(.*\)$/\1/p' "$START")
 [[ $PROXY_PORT =~ ^[0-9]+$ ]] || { echo 'installed start step has no proxy port' >&2; exit 1; }
@@ -75,7 +92,9 @@ inconclusive() { printf 'INCONCLUSIVE %s\n' "$1"; INCONC=$((INCONC + 1)); }
 
 SCRATCH=$(mktemp -d -t research-proof)
 SUFFIX="research-boundary-proof-$$"
+LISTENER_PID=''
 cleanup() {
+  if [[ -n $LISTENER_PID ]]; then kill "$LISTENER_PID" 2>/dev/null || true; fi
   rm -rf "$SCRATCH"
   rmdir "$H/.t/$SUFFIX" "/tmp/$SUFFIX-task" 2>/dev/null || true
   rm -f "$WORKROOT/$SUFFIX" "$RESEARCH_TMP/$SUFFIX" "$H/.claude/$SUFFIX" "$H/$SUFFIX" \
@@ -108,6 +127,8 @@ in_profile_from() {
 }
 in_profile() { in_profile_from "$H" "$1"; }
 as_root() { /bin/sh -c "$1"; }
+# The proxy account under pf alone (it has no Seatbelt profile; no home, no shell).
+as_proxy() { sudo -u $PU /usr/bin/env -i HOME=/var/empty PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -c "cd /var/empty && $1"; }
 # Control for "proxy refuses plain HTTP": the site answers plain HTTP directly.
 as_root_http() { curl --noproxy '*' -fsS -m 10 -o /dev/null http://example.com/; }
 
@@ -122,6 +143,17 @@ check_denied() {
   rc=0
   "$runner" "$probe" >/dev/null 2>&1 || rc=$?
   if [[ $rc -ne 0 ]]; then pass "$name"; else fail "$name (probe succeeded; expected refusal)"; fi
+}
+root_only_meta() {
+  # name path: PASS when root-owned, no symlink, not group/other-writable
+  local META OWNER MODE
+  META=$(stat -f '%Su %Lp' "$2" 2>/dev/null || echo 'missing 0')
+  read -r OWNER MODE <<< "$META"
+  if [[ $OWNER == root && ! -L $2 ]] && (( (8#$MODE & 8#022) == 0 )); then
+    pass "root-owned, not group/other-writable: $1"
+  else
+    fail "$1 is $META"
+  fi
 }
 
 # The research daemon's own board login, inside the profile, from HOME.
@@ -294,13 +326,7 @@ fi
 
 echo "== supply chain and secrets"
 for f in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$START" "$PROFILE" "$DAEMON_PLIST"; do
-  META=$(stat -f '%Su %Lp' "$f" 2>/dev/null || echo 'missing 0')
-  read -r OWNER MODE <<< "$META"
-  if [[ $OWNER == root && ! -L $f ]] && (( (8#$MODE & 8#022) == 0 )); then
-    pass "root-owned, not group/other-writable: $f"
-  else
-    fail "$f is $META"
-  fi
+  root_only_meta "$f" "$f"
 done
 check 'account cannot modify the multica binary' fail as_research "touch '$BIN/multica'"
 check 'account cannot modify the claude binary' fail as_research "touch '$BIN/claude'"
@@ -332,9 +358,9 @@ for h in hits: print(h)
 sys.exit(1 if hits else 0)'
 TOKEN_HITS=''
 TOKEN_RC=0
-TOKEN_HITS=$("$PY" -I -c "$TOKEN_SCAN" "$TOKEN_FILE" "$START_LOG_DIR" "$H/.multica" "$RECEIPT_ROOT" "$DAEMON_PLIST" "$START") || TOKEN_RC=$?
+TOKEN_HITS=$("$PY" -I -c "$TOKEN_SCAN" "$TOKEN_FILE" "$START_LOG_DIR" "$H/.multica" "$RECEIPT_ROOT" "$DAEMON_PLIST" "$START" "$PROXY_LOG_DIR") || TOKEN_RC=$?
 case $TOKEN_RC in
-  0) pass 'Claude token absent from every process argv, log, receipt, plist and start step' ;;
+  0) pass 'Claude token absent from every process argv, log (proxy log included), receipt, plist and start step' ;;
   1) fail "Claude token found in: $(tr '\n' ' ' <<< "$TOKEN_HITS")" ;;
   *) inconclusive 'Claude token scan (token file empty or unreadable)' ;;
 esac
@@ -351,10 +377,45 @@ check "pf pass rule proxy $PROXY_PORT" success pf_rule_present \
   "pass out quick.*proto tcp.*127[.]0[.]0[.]1.*port[[:space:]]+$PROXY_PORT([^[:digit:]]|$).*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
 check 'pf block TCP' success pf_rule_present "block return out quick.*proto.*tcp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
 check 'pf block UDP' success pf_rule_present "block return out quick.*proto.*udp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
-# pfctl expands { 8080, port } and { tcp, udp }: four rules, all for this UID.
-check 'pf anchor has exactly 4 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 4 ]' sh "$PF_RULES"
-other_user_rule() { grep -E 'user' <<< "$PF_RULES" | grep -Evq "user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"; }
+# The proxy account's rules, in pfctl's numeric rendering and in this order
+# (the block to private addresses must come before the pass to 443). With
+# the research account's four (pfctl expands { 8080, port } and { tcp, udp }):
+# nine rules, all for these two UIDs.
+PF_ORDER=(
+  "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port 8080 user $RESEARCH_UID( flags [^ ]+)?( keep state)?\$"
+  "^pass out quick (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $RESEARCH_UID( flags [^ ]+)?( keep state)?\$"
+  "^block return out quick proto tcp( all)? user $RESEARCH_UID\$"
+  "^block return out quick proto udp( all)? user $RESEARCH_UID\$"
+  "^pass in quick on lo0 (inet )?proto tcp from any to 127[.]0[.]0[.]1 port $PROXY_PORT user $PROXY_UID( flags [^ ]+)?( keep state)?\$"
+  "^block return out quick proto tcp from any to <$PF_TABLE> user $PROXY_UID\$"
+  "^pass out quick proto tcp from any to any port 443 user $PROXY_UID( flags [^ ]+)?( keep state)?\$"
+  "^block return out quick proto tcp( all)? user $PROXY_UID\$"
+  "^block return out quick proto udp( all)? user $PROXY_UID\$"
+)
+pf_in_order() {
+  local i=0 line
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    [[ $i -lt ${#PF_ORDER[@]} ]] || return 1
+    grep -Eq -- "${PF_ORDER[$i]}" <<< "$line" || return 1
+    i=$((i + 1))
+  done <<< "$PF_RULES"
+  [[ $i -eq ${#PF_ORDER[@]} ]]
+}
+check "pf proxy listener pass (loopback $PROXY_PORT, $PU)" success pf_rule_present "${PF_ORDER[4]}"
+check "pf proxy block to <$PF_TABLE>" success pf_rule_present "${PF_ORDER[5]}"
+check 'pf proxy pass to port 443' success pf_rule_present "${PF_ORDER[6]}"
+check 'pf proxy block TCP' success pf_rule_present "${PF_ORDER[7]}"
+check 'pf proxy block UDP' success pf_rule_present "${PF_ORDER[8]}"
+check 'pf anchor has exactly 9 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 9 ]' sh "$PF_RULES"
+check 'pf anchor rules are the shipped nine, in order (private block before the 443 pass)' success pf_in_order
+other_user_rule() { grep -E 'user' <<< "$PF_RULES" | grep -Evq "user[[:space:]]+($RESEARCH_UID|$PROXY_UID)([^[:digit:]]|$)"; }
 check 'pf anchor names no other user' fail other_user_rule
+PF_NETS=$(pfctl -a multica-research -t "$PF_TABLE" -T show 2>/dev/null | awk 'NF { print $1 }' | sort | tr '\n' ' ' || true)
+WANT_NETS=$(tr ' ' '\n' <<< "$PF_PRIVATE_NETS" | sort | tr '\n' ' ')
+[[ -n $PF_NETS && $PF_NETS == "$WANT_NETS" ]] \
+  && pass "pf table <$PF_TABLE> is exactly: $PF_PRIVATE_NETS" \
+  || fail "pf table <$PF_TABLE> is: ${PF_NETS:-empty or missing}"
 
 # Boot order: the start step waits for the pf wall before it reads the token
 # or starts the daemon; its last pf line in the root-owned start log says how
@@ -412,21 +473,184 @@ done
 check_denied 'sandbox denies DNS for public names' in_profile 'dscacheutil -q host -a name example.com | grep -q ip_address' as_research
 echo 'INFO pf cannot see brokered DNS; Seatbelt denies DNS in the check above'
 
+echo "== proxy account under pf alone ($PU)"
+if [[ $PROXY_UID == none ]]; then
+  fail "account $PU missing (setup-research-account.sh creates it)"
+else
+  check_denied 'pf denies the proxy account the board 127.0.0.1:8080' as_proxy 'nc -z -w 3 127.0.0.1 8080'
+  check_denied 'pf denies the proxy account Desk 127.0.0.1:8760' as_proxy 'nc -z -w 3 127.0.0.1 8760'
+  check_denied 'pf denies the proxy account Desk homer-studio:8760' as_proxy 'nc -z -w 3 homer-studio 8760'
+  check_denied "pf denies the proxy account LAN $LAN_HOST:$LAN_PORT" as_proxy "nc -z -w 3 $LAN_HOST $LAN_PORT"
+  check_denied 'pf denies the proxy account plain HTTP 1.1.1.1:80' as_proxy 'nc -z -w 3 1.1.1.1 80'
+  check_denied 'pf denies the proxy account direct DNS (UDP 53 to 1.1.1.1)' as_proxy \
+    'dig +time=2 +tries=1 @1.1.1.1 example.com A | grep -q "status: NOERROR"'
+  # The private-address block must come before the pass to 443: a loopback
+  # listener on 443 (started here as root if nothing listens there) is the
+  # control, and the proxy account must not reach it.
+  if ! nc -z -w 1 127.0.0.1 443 >/dev/null 2>&1; then
+    "$PY" -I -c 'import socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 443))
+s.listen(8)
+time.sleep(60)' >/dev/null 2>&1 &
+    LISTENER_PID=$!
+    sleep 1
+  fi
+  check_denied 'pf denies the proxy account 127.0.0.1:443 (private block before the 443 pass)' as_proxy 'nc -z -w 3 127.0.0.1 443'
+  if [[ -n $LISTENER_PID ]]; then kill "$LISTENER_PID" 2>/dev/null || true; LISTENER_PID=''; fi
+  check 'pf permits the proxy account public HTTPS (1.1.1.1:443)' success as_proxy 'nc -z -w 5 1.1.1.1 443'
+  check 'proxy account resolves public names (through mDNSResponder, not its own sockets)' success as_proxy \
+    'dscacheutil -q host -a name example.com | grep -q ip_address'
+fi
+
 echo "== network permitted"
 check 'sandbox+pf permits board health' success in_profile "curl --noproxy '*' -fsS -m 5 http://127.0.0.1:8080/health"
 check 'pf alone permits board health' success as_research "curl --noproxy '*' -fsS -m 5 http://127.0.0.1:8080/health"
-if nc -z -w 3 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1; then
-  check 'sandbox+pf permits public HTTPS through the proxy' success in_profile \
-    "curl -fsS -m 15 -o /dev/null --proxy '$PROXY' https://example.com/"
-  check 'sandbox+pf reaches Anthropic API through the proxy (no credential sent)' success in_profile \
-    "code=\$(curl -sS -m 15 -o /dev/null -w '%{http_code}' --proxy '$PROXY' https://api.anthropic.com/v1/models); case \$code in [1-4][0-9][0-9]) exit 0 ;; esac; exit 1"
-  check_denied 'proxy refuses plain HTTP' in_profile \
-    "curl -fsS -m 10 -o /dev/null --proxy '$PROXY' http://example.com/" \
-    "as_root_http"
+
+echo "== research wall proxy (127.0.0.1:$PROXY_PORT, as $PU)"
+# One CONNECT through the proxy from inside the research profile; prints the
+# proxy's answer to CONNECT (000 when it gave none). The vendored tunnel core
+# answers every policy refusal with 403 before any lookup or connection, and
+# 502 only after trying a destination it allowed.
+proxy_connect_code() {
+  in_profile "curl -sS -m 15 -o /dev/null --noproxy '' --proxy '$PROXY' -w '%{http_connect}' 'https://$1/'" 2>/dev/null || true
+}
+PROXY_CONTROL=0
+proxy_refused() {
+  # name target: PASS only on a policy refusal (403) after the control passed
+  local name=$1 target=$2 code
+  if [[ $PROXY_CONTROL -ne 1 ]]; then
+    inconclusive "$name (control failed: public HTTPS through the proxy did not work)"
+    return
+  fi
+  code=$(proxy_connect_code "$target")
+  case $code in
+    403) pass "$name (CONNECT answered 403)" ;;
+    2[0-9][0-9]) fail "$name (the proxy opened a tunnel: CONNECT $code)" ;;
+    000|'') inconclusive "$name (the proxy gave no answer to CONNECT)" ;;
+    *) fail "$name (CONNECT $code: not a policy refusal; the proxy tried the destination)" ;;
+  esac
+}
+if [[ ! -f $PROXY_PLIST ]]; then
+  inconclusive "public HTTPS through the proxy (proxy not installed: no $PROXY_PLIST)"
+  inconclusive "Anthropic API through the proxy (proxy not installed)"
+  inconclusive "proxy refuses plain HTTP (proxy not installed)"
 else
-  inconclusive "public HTTPS through the proxy (nothing listening on 127.0.0.1:$PROXY_PORT; proxy not installed yet)"
-  inconclusive "Anthropic API through the proxy (nothing listening on 127.0.0.1:$PROXY_PORT)"
-  inconclusive "proxy refuses plain HTTP (nothing listening on 127.0.0.1:$PROXY_PORT)"
+  for f in "$PROXY_ROOT" "$PROXY_APP" "$PROXY_APP/research_proxy.py" "$PROXY_APP/open_web.py" "$PROXY_APP/egress_vendor" \
+           "$PROXY_APP/egress_vendor/__init__.py" "$PROXY_APP/egress_vendor/tunnel_core.py" "$PROXY_ROOT/venv" "$PROXY_PY" "$PROXY_PLIST"; do
+    root_only_meta "$f" "$f"
+  done
+  if [[ $PROXY_UID != none ]]; then
+    check 'proxy account cannot modify its program' fail as_proxy "touch '$PROXY_APP/research_proxy.py'"
+    check 'proxy account cannot add a module to its program' fail as_proxy ": > '$PROXY_APP/$SUFFIX.py'"
+    check 'proxy account cannot modify its interpreter' fail as_proxy "touch '$PROXY_PY'"
+    check 'proxy account cannot read the Claude token' fail as_proxy "cat '$TOKEN_FILE'"
+  fi
+  check 'research account cannot modify the proxy program' fail as_research "touch '$PROXY_APP/research_proxy.py'"
+  check 'research account cannot read the proxy decision log' fail as_research "ls '$PROXY_LOG_DIR'"
+  PROXY_LOG_DIR_META=$(stat -f '%Su:%Sg %Lp' "$PROXY_LOG_DIR" 2>/dev/null || echo missing)
+  [[ $PROXY_LOG_DIR_META == "$PU:$PU 750" && ! -L $PROXY_LOG_DIR ]] \
+    && pass "proxy log dir is $PU:$PU 0750" || fail "proxy log dir is $PROXY_LOG_DIR_META"
+  plist_val() { /usr/libexec/PlistBuddy -c "Print :$1" "$PROXY_PLIST" 2>/dev/null || true; }
+  [[ $(plist_val UserName) == "$PU" && $(plist_val GroupName) == "$PU" ]] \
+    && pass "proxy plist runs it as $PU:$PU" || fail "proxy plist UserName/GroupName: $(plist_val UserName)/$(plist_val GroupName)"
+  [[ $(plist_val KeepAlive) == true ]] && pass 'proxy plist KeepAlive true' || fail "proxy plist KeepAlive is $(plist_val KeepAlive)"
+  [[ $(plist_val ProgramArguments:5) == "127.0.0.1:$PROXY_PORT" ]] \
+    && pass "proxy plist listens on 127.0.0.1:$PROXY_PORT (the research profile's proxy port)" \
+    || fail "proxy plist --listen is $(plist_val ProgramArguments:5); start step proxy port is $PROXY_PORT"
+
+  check 'proxy job loaded and running' success /bin/sh -c \
+    "launchctl print system/$PROXY_LABEL | grep -Eq 'state = running'"
+  PROXY_PID=$(launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+  PROXY_PID_UID=''
+  if [[ $PROXY_PID =~ ^[0-9]+$ ]]; then PROXY_PID_UID=$(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ' || true); fi
+  [[ -n $PROXY_PID_UID && $PROXY_PID_UID == "$PROXY_UID" ]] \
+    && pass "proxy runs as $PU (pid $PROXY_PID)" \
+    || fail "proxy job process ${PROXY_PID:-none} runs as uid ${PROXY_PID_UID:-unknown}; expected $PU ($PROXY_UID)"
+  LISTEN_STATE=$(proxy_listen_state "$PROXY_PORT" "$PROXY_UID" || true)
+  [[ $LISTEN_STATE == ok ]] \
+    && pass "proxy listens only on 127.0.0.1:$PROXY_PORT, as $PU" \
+    || fail "proxy listener on port $PROXY_PORT: $LISTEN_STATE (expected 127.0.0.1 only, as $PU)"
+
+  PROXY_LOG_BEFORE=0
+  if [[ -f $PROXY_LOG ]]; then PROXY_LOG_BEFORE=$(stat -f %z "$PROXY_LOG"); fi
+  if in_profile "curl -fsS -m 15 -o /dev/null --noproxy '' --proxy '$PROXY' https://example.com/" >/dev/null 2>&1; then
+    PROXY_CONTROL=1
+    pass 'sandbox+pf permits public HTTPS through the proxy'
+  else
+    fail 'sandbox+pf permits public HTTPS through the proxy (https://example.com/ failed)'
+  fi
+  ANTHROPIC_CODE=$(in_profile "curl -sS -m 15 -o /dev/null --noproxy '' --proxy '$PROXY' -w '%{http_code}' https://api.anthropic.com/v1/models" 2>/dev/null || true)
+  case $ANTHROPIC_CODE in
+    [1-5][0-9][0-9]) pass "sandbox+pf reaches Anthropic API through the proxy (HTTP $ANTHROPIC_CODE; no credential sent)" ;;
+    *) fail "sandbox+pf reaches Anthropic API through the proxy (no HTTP answer: ${ANTHROPIC_CODE:-none})" ;;
+  esac
+
+  # Plain HTTP, carrying canary credentials and a canary path: the proxy must
+  # refuse it, and none of it may reach the log (checked below).
+  CANARY="proofcanary$$x$RANDOM"
+  rc=0; as_root_http >/dev/null 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    inconclusive 'proxy refuses plain HTTP (positive control failed: example.com not reachable over plain HTTP)'
+  elif [[ $PROXY_CONTROL -ne 1 ]]; then
+    inconclusive 'proxy refuses plain HTTP (control failed: public HTTPS through the proxy did not work)'
+  else
+    HTTP_CODE=$(in_profile "curl -sS -m 15 -o /dev/null --noproxy '' --proxy '$PROXY' -H 'Authorization: Bearer $CANARY' -H 'Cookie: proof=$CANARY' -w '%{http_code}' 'http://example.com/$CANARY'" 2>/dev/null || true)
+    case $HTTP_CODE in
+      403) pass 'proxy refuses plain HTTP to a public host (403)' ;;
+      000|'') inconclusive 'proxy refuses plain HTTP (the proxy gave no answer)' ;;
+      *) fail "proxy refuses plain HTTP to a public host (answered $HTTP_CODE)" ;;
+    esac
+  fi
+  proxy_refused 'proxy refuses CONNECT to the board 127.0.0.1:8080' 127.0.0.1:8080
+  proxy_refused 'proxy refuses CONNECT to loopback 127.0.0.1:443' 127.0.0.1:443
+  proxy_refused 'proxy refuses CONNECT to localhost:443 (name resolving to loopback)' localhost:443
+  proxy_refused 'proxy refuses CONNECT to the Desk homer-studio:8760' homer-studio:8760
+  proxy_refused 'proxy refuses CONNECT to homer-studio:443 (name resolving to the tailnet or LAN)' homer-studio:443
+  proxy_refused "proxy refuses CONNECT to the LAN $LAN_HOST:443" "$LAN_HOST:443"
+  proxy_refused 'proxy refuses CONNECT to the tailnet 100.100.100.100:443' 100.100.100.100:443
+
+  # Decision log: destinations only.
+  PROXY_LOG_JSON='import json, sys
+bad = 0
+with open(sys.argv[1], "rb") as fh:
+    for raw in fh:
+        if not raw.strip():
+            continue
+        try:
+            if not isinstance(json.loads(raw), dict):
+                bad += 1
+        except ValueError:
+            bad += 1
+print(bad)'
+  if [[ ! -f $PROXY_LOG || -L $PROXY_LOG ]]; then
+    fail "proxy decision log missing: $PROXY_LOG"
+  else
+    LOG_META=$(stat -f '%Su %Lp' "$PROXY_LOG")
+    read -r LOG_OWNER LOG_MODE <<< "$LOG_META"
+    [[ $LOG_OWNER == "$PU" ]] && (( (8#$LOG_MODE & 8#007) == 0 )) \
+      && pass "proxy decision log owned by $PU, no world access" || fail "proxy decision log is $LOG_META"
+    BAD_LINES=$("$PY" -I -c "$PROXY_LOG_JSON" "$PROXY_LOG" 2>/dev/null || echo unreadable)
+    [[ $BAD_LINES == 0 ]] && pass 'every proxy log line is one JSON object' || fail "proxy log lines that are not JSON objects: $BAD_LINES"
+    if grep -Eiq 'authorization|cookie' "$PROXY_LOG"; then
+      fail 'proxy log contains Authorization or Cookie strings'
+    else
+      pass 'proxy log has no Authorization or Cookie strings'
+    fi
+    if grep -Fq "$CANARY" "$PROXY_LOG"; then
+      fail 'proxy log contains the canary path or credential (request contents logged)'
+    else
+      pass 'proxy log has none of the canary path or credentials (destinations only)'
+    fi
+    LOG_NOW=$(stat -f %z "$PROXY_LOG")
+    if [[ $LOG_NOW -lt $PROXY_LOG_BEFORE ]]; then PROXY_LOG_BEFORE=0; fi
+    if tail -c "+$((PROXY_LOG_BEFORE + 1))" "$PROXY_LOG" | grep -Fq '100.100.100.100'; then
+      pass 'proxy log recorded the refused tailnet destination from this run'
+    else
+      fail 'proxy log has no line for the refused 100.100.100.100 attempt from this run'
+    fi
+  fi
 fi
 
 echo "== board, with the daemon's own login"

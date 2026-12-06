@@ -7,7 +7,9 @@
 #   2. reload /etc/pf.conf;
 #   3. snapshot again and require every section outside the multica-research
 #      anchor to hold the same rules in the same order (duplicates included);
-#      only this anchor and the main ruleset's reference to it may differ;
+#      only this anchor's own rules (the research and proxy accounts' rules,
+#      checked exactly by install.sh and the start step's gate) and the main
+#      ruleset's one reference line to it may differ;
 #   4. on any drift, name the section and the missing or added rule text
 #      (rule text is not secret), run the caller's restore step, which
 #      re-loads the saved pre-change pf.conf, and return non-zero.
@@ -72,13 +74,16 @@ pf_snapshot() {
 # pf_compare BEFORE AFTER: exit 0 only when every section outside the
 # multica-research anchor holds the same rules in the same order, with the
 # same duplicates. The only difference allowed is this boundary's own: the
-# multica-research anchor's sections, and the main ruleset's reference to it
-# (added by install, removed by rollback). A section absent on one side
-# counts as empty. For each changed section it prints one plain line naming
-# it, then the rules missing or added (with repeats), or that the same rules
-# now run in a different order.
+# two sections of the multica-research anchor itself (not its children: this
+# boundary never creates any), and in the main ruleset exactly the line
+# `anchor "multica-research" all` (added by install, removed by rollback); any
+# other line naming multica-research, such as a child anchor reference, is
+# drift. A section absent on one side counts as empty. For each changed
+# section it prints one plain line naming it, then the rules missing or added
+# (with repeats), or that the same rules now run in a different order.
 pf_compare() {
   /usr/bin/awk '
+    function ours(s) { return s == "anchor multica-research rules" || s == "anchor multica-research nat" }
     { f = (FILENAME == ARGV[1]) ? 1 : 2 }
     /^### / {
       sec = substr($0, 5)
@@ -87,8 +92,8 @@ pf_compare() {
     }
     NF == 0 { next }
     {
-      if (sec ~ /^anchor multica-research( |\/)/) next
-      if (sec ~ /^main / && $0 ~ /"multica-research(\/[^"]*)?"/) next
+      if (ours(sec)) next
+      if (sec == "main rules" && $0 ~ /^anchor "multica-research"( all)?$/) next
       k = f SUBSEP sec
       line[k, ++cnt[k]] = $0
     }
@@ -96,7 +101,7 @@ pf_compare() {
       drift = 0
       for (s = 1; s <= ns; s++) {
         sec = secs[s]
-        if (sec ~ /^anchor multica-research( |\/)/) continue
+        if (ours(sec)) continue
         b = 1 SUBSEP sec; a = 2 SUBSEP sec
         nb = cnt[b] + 0; na = cnt[a] + 0
         same = (nb == na)

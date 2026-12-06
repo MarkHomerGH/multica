@@ -1,9 +1,11 @@
 #!/bin/bash
 # Static and offline checks for the research boundary files. No root, no
 # machine state changes: syntax checks, a sandbox-exec run of the rendered
-# profile on harmless commands as the current user, rule-shape checks, token
-# hygiene greps, placeholder checks, and the start step's limits reader and
-# in-force writer exercised against temporary fixtures.
+# profile on harmless commands as the current user, rule-shape checks, a
+# non-root `pfctl -nvf` parse of the rendered anchor (stand-in users) fed to
+# all three rule checkers, token hygiene greps, placeholder checks, the
+# start step's limits reader and in-force writer against temporary fixtures,
+# and the proxy listener check against a fake lsof.
 #
 #   bash deploy/grandin/research-boundary/selftest.sh
 set -uo pipefail
@@ -23,15 +25,18 @@ trap 'rm -rf "$WORK"' EXIT
 
 SCRIPTS=(
   "$HERE/install.sh" "$HERE/rollback.sh" "$HERE/proof-test.sh" "$HERE/pf-guard.sh"
-  "$HERE/start-research-daemon.sh" "$HERE/enter-claude-token.sh" "$HERE/selftest.sh"
-  "$GRANDIN/setup-research-account.sh"
+  "$HERE/proxy-listen.sh" "$HERE/start-research-daemon.sh" "$HERE/enter-claude-token.sh"
+  "$HERE/selftest.sh" "$GRANDIN/setup-research-account.sh"
 )
 PROFILE_SRC=$HERE/multica-research.sb
 ANCHOR_SRC=$HERE/pf.anchor
 PLIST_SRC=$HERE/com.markhomer.multica-research-daemon.plist
 BOOT_PLIST_SRC=$HERE/com.markhomer.pf-multica-research.plist
+PROXY_PLIST_SRC=$HERE/com.markhomer.multica-research-proxy.plist
 START_SRC=$HERE/start-research-daemon.sh
+SETUP=$GRANDIN/setup-research-account.sh
 PORT=18999
+PRIVATE_NETS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10'
 # Every script except this one (its own greps name the patterns they look for).
 CHECKED=()
 for s in "${SCRIPTS[@]}"; do [[ $s == "$HERE/selftest.sh" ]] || CHECKED+=("$s"); done
@@ -54,6 +59,26 @@ else
   echo 'SKIP shellcheck (not installed)'
 fi
 
+echo "== proxy plist"
+expect 'plutil -lint proxy plist' plutil -lint "$PROXY_PLIST_SRC"
+proxy_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$PROXY_PLIST_SRC" 2>/dev/null; }
+expect 'proxy plist label' test "$(proxy_get Label)" = com.markhomer.multica-research-proxy
+expect 'proxy plist UserName is the proxy account' test "$(proxy_get UserName)" = multica-research-proxy
+expect 'proxy plist GroupName is the proxy group' test "$(proxy_get GroupName)" = multica-research-proxy
+PROXY_ARGS=$(for i in 0 1 2 3 4 5 6 7 8; do proxy_get "ProgramArguments:$i" || echo '<end>'; done | tr '\n' '|')
+expect 'proxy plist runs exactly the root-owned venv python -s -E on the app with --listen 127.0.0.1:<port> --log' test "$PROXY_ARGS" = \
+  '/usr/local/multica-research-proxy/venv/bin/python|-s|-E|/usr/local/multica-research-proxy/app/research_proxy.py|--listen|127.0.0.1:__RESEARCH_PROXY_PORT__|--log|/Library/Logs/multica-research-proxy/egress.jsonl|<end>|'
+expect 'proxy plist KeepAlive true' test "$(proxy_get KeepAlive)" = true
+expect 'proxy plist RunAtLoad true' test "$(proxy_get RunAtLoad)" = true
+expect 'proxy plist throttles restarts (ThrottleInterval 10)' test "$(proxy_get ThrottleInterval)" = 10
+expect 'proxy plist works in /var/empty' test "$(proxy_get WorkingDirectory)" = /var/empty
+expect_not 'proxy plist carries no environment' proxy_get EnvironmentVariables
+for k in StandardOutPath StandardErrorPath; do
+  expect "proxy plist $k is in the root-owned research log dir, never the proxy-owned one" \
+    test "$(proxy_get "$k")" = /Library/Logs/multica-research/proxy.out.log
+done
+expect 'proxy plist explains KeepAlive' grep -Fq 'KeepAlive is true' "$PROXY_PLIST_SRC"
+
 echo "== placeholders and rendering"
 expect 'start step has the proxy port placeholder' grep -Fxq 'PROXY_PORT=__RESEARCH_PROXY_PORT__' "$START_SRC"
 expect 'start step has the temp dir placeholder' grep -Fxq 'RESEARCH_TMP=__RESEARCH_TMP__' "$START_SRC"
@@ -62,26 +87,154 @@ expect 'pf.anchor has the proxy port placeholder' grep -Fq '__RESEARCH_PROXY_POR
 for f in pf.anchor multica-research.sb start-research-daemon.sh; do
   expect "install.sh renders $f" grep -Fq "render \"\$HERE/$f\"" "$HERE/install.sh"
 done
+expect 'install.sh renders the proxy plist' grep -Fq 'render "$HERE/$PROXY_LABEL.plist" "$WORK/$PROXY_LABEL.plist"' "$HERE/install.sh"
+expect 'install.sh lints the rendered proxy plist' grep -Fq 'plutil -lint "$WORK/$PROXY_LABEL.plist"' "$HERE/install.sh"
+expect 'install.sh installs the rendered proxy plist' grep -Fq 'install_file "$WORK/$PROXY_LABEL.plist" "$PROXY_PLIST" 0644' "$HERE/install.sh"
 expect 'install.sh substitutes the port' grep -Fq 's|__RESEARCH_PROXY_PORT__|$PROXY_PORT|g' "$HERE/install.sh"
 expect 'install.sh substitutes the temp dir' grep -Fq 's|__RESEARCH_TMP__|${tmpdir:-__RESEARCH_TMP__}|g' "$HERE/install.sh"
-for f in pf.anchor multica-research.sb start-research-daemon.sh; do
+for f in pf.anchor multica-research.sb start-research-daemon.sh com.markhomer.multica-research-proxy.plist; do
   sed -e "s|__RESEARCH_PROXY_PORT__|$PORT|g" -e "s|__RESEARCH_TMP__|/private/var/folders/xx/yy/T|g" "$HERE/$f" > "$WORK/$f"
   expect_not "rendered $f has no placeholder left" grep -q '__RESEARCH_' "$WORK/$f"
 done
 expect 'rendered start step parses' bash -n "$WORK/start-research-daemon.sh"
+expect 'rendered proxy plist lints' plutil -lint "$WORK/com.markhomer.multica-research-proxy.plist"
+expect 'rendered proxy plist listens on the rendered port' test \
+  "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:5' "$WORK/com.markhomer.multica-research-proxy.plist" 2>/dev/null)" = "127.0.0.1:$PORT"
 
 echo "== pf.anchor"
 RULES=()
 while IFS= read -r line; do RULES+=("$line"); done < <(grep -Ev '^[[:space:]]*(#|$)' "$ANCHOR_SRC")
 EXPECTED=(
+  'table <research_proxy_private> const { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, ::1, fc00::/7, fe80::/10 }'
   'pass out quick proto tcp from any to 127.0.0.1 port { 8080, __RESEARCH_PROXY_PORT__ } user multica-research'
   'block return out quick proto { tcp, udp } user multica-research'
+  'pass in quick on lo0 proto tcp from any to 127.0.0.1 port __RESEARCH_PROXY_PORT__ user multica-research-proxy'
+  'block return out quick proto tcp from any to <research_proxy_private> user multica-research-proxy'
+  'pass out quick proto tcp from any to any port 443 user multica-research-proxy'
+  'block return out quick proto { tcp, udp } user multica-research-proxy'
 )
-expect 'pf.anchor has exactly two rules' test "${#RULES[@]}" -eq 2
-expect 'pf.anchor rule 1 is the 8080 + proxy pass' test "${RULES[0]:-}" = "${EXPECTED[0]}"
-expect 'pf.anchor rule 2 blocks tcp and udp' test "${RULES[1]:-}" = "${EXPECTED[1]}"
-expect_not 'pf.anchor names no other user' /bin/sh -c "grep user '$ANCHOR_SRC' | grep -vq 'user multica-research\$'"
+expect 'pf.anchor has exactly the table and six rules' test "${#RULES[@]}" -eq 7
+expect 'pf.anchor line 1 is the private-address table (const)' test "${RULES[0]:-}" = "${EXPECTED[0]}"
+expect 'pf.anchor rule 1 is the 8080 + proxy pass' test "${RULES[1]:-}" = "${EXPECTED[1]}"
+expect 'pf.anchor rule 2 blocks tcp and udp' test "${RULES[2]:-}" = "${EXPECTED[2]}"
+expect 'pf.anchor rule 3 passes inbound loopback connections to the proxy listener' test "${RULES[3]:-}" = "${EXPECTED[3]}"
+expect 'pf.anchor rule 4 blocks the proxy account to every private network' test "${RULES[4]:-}" = "${EXPECTED[4]}"
+expect 'pf.anchor rule 5 passes the proxy account to port 443' test "${RULES[5]:-}" = "${EXPECTED[5]}"
+expect 'pf.anchor rule 6 blocks every other proxy tcp and udp' test "${RULES[6]:-}" = "${EXPECTED[6]}"
+TABLE_NETS=$(sed -n 's/^table <research_proxy_private> const { \(.*\) }$/\1/p' "$ANCHOR_SRC" | tr -d ',')
+expect 'pf.anchor table holds exactly the specified networks' test "$TABLE_NETS" = "$PRIVATE_NETS"
+for f in "$START_SRC" "$HERE/install.sh" "$HERE/proof-test.sh"; do
+  expect "${f##*/} names the same private networks" grep -Fxq "PF_PRIVATE_NETS='$PRIVATE_NETS'" "$f"
+done
+expect 'pf.anchor: the private block comes before the 443 pass' test \
+  "$(grep -n 'to <research_proxy_private>' "$ANCHOR_SRC" | cut -d: -f1)" -lt "$(grep -n 'port 443' "$ANCHOR_SRC" | cut -d: -f1)"
+expect_not 'pf.anchor never passes the proxy account to anything but 443 or its own listener' /bin/sh -c \
+  "grep '^pass' '$ANCHOR_SRC' | grep 'multica-research-proxy\$' | grep -Ev 'port (443|__RESEARCH_PROXY_PORT__) user' | grep -q ."
+expect_not 'pf.anchor allows the proxy account no UDP or DNS' /bin/sh -c "grep '^pass' '$ANCHOR_SRC' | grep -Eq 'udp|port (53|domain)'"
+expect_not 'pf.anchor names no other user' /bin/sh -c "grep user '$ANCHOR_SRC' | grep -Evq 'user multica-research(-proxy)?\$'"
 expect_not 'pf.anchor never mentions the multica-agent or Hazmat anchors' grep -Eq 'multica-agent|anchor' "$ANCHOR_SRC"
+
+echo "== pf rule set: install verifier, start-step gate and proof agree"
+# The rendered anchor, with stand-in users (nobody, _www) so pfctl -nvf
+# parses it without root and without the real accounts.
+R_UID=$(id -u nobody 2>/dev/null); P_UID=$(id -u _www 2>/dev/null)
+sed -e 's/user multica-research-proxy$/user _www/' -e 's/user multica-research$/user nobody/' "$WORK/pf.anchor" > "$WORK/standin.anchor"
+printf 'anchor "multica-research"\nload anchor "multica-research" from "%s"\n' "$WORK/standin.anchor" > "$WORK/standin.main"
+fn_from() { sed -n "/^$1() {\$/,/^}\$/p" "$2"; }
+INSTALL_VERIFY="$(grep -E '^(ANCHOR|PF_TABLE|PF_PRIVATE_NETS)=' "$HERE/install.sh")
+$(fn_from pf_expected_patterns "$HERE/install.sh")
+$(fn_from verify_pf_rules "$HERE/install.sh")
+$(fn_from verify_pf_table "$HERE/install.sh")"
+GATE_FN=$(sed -n '/^PF_SLOTS=/,/^RESEARCH_UID=/p' "$WORK/start-research-daemon.sh" | sed '$d')
+PROOF_ORDER="$(sed -n '/^PF_ORDER=($/,/^)$/p' "$HERE/proof-test.sh")
+$(fn_from pf_in_order "$HERE/proof-test.sh")"
+expect 'install verifier extracted' grep -Fq 'verify_pf_table()' <<< "$INSTALL_VERIFY"
+expect 'gate function extracted from the rendered start step' grep -Fq 'pf_wall_ready()' <<< "$GATE_FN"
+expect 'proof order check extracted' grep -Fq 'pf_in_order()' <<< "$PROOF_ORDER"
+GT=$WORK/gate
+mkdir -p "$GT"
+cat > "$GT/pfctl" <<'FAKE'
+#!/bin/bash
+case "$*" in
+  "-s info") cat "$GATE_DIR/info" ;;
+  "-sr") cat "$GATE_DIR/main" ;;
+  "-a multica-research -sr") [[ -f $GATE_DIR/rules ]] || exit 1; cat "$GATE_DIR/rules" ;;
+  "-a multica-research -t research_proxy_private -T show") [[ -f $GATE_DIR/table ]] || exit 1; cat "$GATE_DIR/table" ;;
+  *) exit 1 ;;
+esac
+FAKE
+chmod +x "$GT/pfctl"
+ON='Status: Enabled for 0 days 00:00:05           Debug: Urgent'
+OFF='Status: Disabled for 0 days 00:00:00         Debug: Urgent'
+MAINREF=$'scrub-anchor "com.apple/*" all fragment reassemble\nanchor "com.apple/*" all\nanchor "multica-research" all'
+GOODTABLE=$(for n in $PRIVATE_NETS; do printf '   %s\n' "$n"; done)
+gate_case() {
+  # name info main rules [table] (NOFILE: pfctl fails); prints
+  # "<READY|NOTREADY> <enabled> <referenced> <rules> <table>" for uids $GATE_UIDS
+  local name=$1 dir=$GT/$1 table=${5-$GOODTABLE}
+  mkdir -p "$dir"
+  printf '%s\n' "$2" > "$dir/info"
+  printf '%s\n' "$3" > "$dir/main"
+  if [[ $4 != NOFILE ]]; then printf '%s\n' "$4" > "$dir/rules"; fi
+  if [[ $table != NOFILE ]]; then printf '%s\n' "$table" > "$dir/table"; fi
+  GATE_DIR=$dir bash -c 'set -euo pipefail; PFCTL=$1; PF_ANCHOR=multica-research; PROXY_PORT=18999; eval "$2"
+    if pf_wall_ready $3 $4; then r=READY; else r=NOTREADY; fi; echo "$r $PF_ENABLED $PF_REFERENCED $PF_RULES $PF_NETS"' \
+    sh "$GT/pfctl" "$GATE_FN" ${GATE_UIDS:-502 503} 2>&1
+}
+install_rules_ok() {
+  # file [nv]: install.sh's verify_pf_rules with the stand-in uids
+  bash -c 'set -euo pipefail; RESEARCH_UID=$1; PROXY_UID=$2; PROXY_PORT=18999; eval "$3"; verify_pf_rules "$4" ${5:-}' \
+    sh "$R_UID" "$P_UID" "$INSTALL_VERIFY" "$@"
+}
+install_table_ok() {
+  bash -c 'set -euo pipefail; eval "$1"; verify_pf_table "$2"' sh "$INSTALL_VERIFY" "$1"
+}
+proof_rules_ok() {
+  # file: proof-test.sh's in-order check on `pfctl -a ... -sr` text
+  bash -c 'set -euo pipefail; RESEARCH_UID=$1; PROXY_UID=$2; PROXY_PORT=18999; PF_TABLE=research_proxy_private
+    eval "$3"; PF_RULES=$(sed -E "s/[[:space:]]*=[[:space:]]*/ /g" "$4"); pf_in_order' sh "$R_UID" "$P_UID" "$PROOF_ORDER" "$1"
+}
+NV=$WORK/standin.nv
+if /sbin/pfctl -nvf "$WORK/standin.main" > "$NV" 2>/dev/null; then
+  ok 'pfctl -nvf parses the rendered anchor (stand-in users, no root)'
+  expect 'install verifier accepts the pfctl rendering (nv mode)' install_rules_ok "$NV" nv
+  sed -n 's/^table <research_proxy_private> const { \(.*\) }$/\1/p' "$NV" | tr ' ' '\n' > "$WORK/nv.table"
+  expect 'install table verifier accepts the pfctl table rendering' install_table_ok "$WORK/nv.table"
+  # What `pfctl -a multica-research -sr` shows once loaded: the rules only.
+  grep -Ev '^anchor "multica-research" all$|^table <' "$NV" > "$WORK/live.rules"
+  expect 'pfctl rendering has exactly nine rules (no hidden automatic table)' test "$(grep -c . "$WORK/live.rules")" -eq 9
+  expect_not 'pfctl rendering created no automatic table' grep -q '__automatic' "$NV"
+  expect 'install verifier accepts the loaded-rule form' install_rules_ok "$WORK/live.rules"
+  expect 'proof in-order check accepts the loaded-rule form' proof_rules_ok "$WORK/live.rules"
+  NVTABLE=$(sed 's/^/   /' "$WORK/nv.table")
+  expect 'gate: pfctl rendering -> READY' test \
+    "$(GATE_UIDS="$R_UID $P_UID" gate_case standin "$ON" "$MAINREF" "$(cat "$WORK/live.rules")" "$NVTABLE")" = 'READY yes yes yes yes'
+  # Mutations every checker must refuse.
+  awk '/to <research_proxy_private>/ { held = $0; next } /port = 443/ { print; print held; next } { print }' "$WORK/live.rules" > "$WORK/m-443-first.rules"
+  grep -v "udp all user = $P_UID" "$WORK/live.rules" > "$WORK/m-no-proxy-udp.rules"
+  { cat "$WORK/live.rules"; echo 'pass out quick all'; } > "$WORK/m-extra.rules"
+  sed "s/<research_proxy_private> user = $P_UID/<research_proxy_private> user = 1/" "$WORK/live.rules" > "$WORK/m-private-other-uid.rules"
+  grep -v 'on lo0' "$WORK/live.rules" > "$WORK/m-no-listener.rules"
+  sed "s/port = 443 user/port = 80 user/" "$WORK/live.rules" > "$WORK/m-port-80.rules"
+  for m in 443-first no-proxy-udp extra private-other-uid no-listener port-80; do
+    expect_not "install verifier refuses mutation: $m" install_rules_ok "$WORK/m-$m.rules"
+    expect_not "proof in-order check refuses mutation: $m" proof_rules_ok "$WORK/m-$m.rules"
+    expect "gate refuses mutation: $m" test \
+      "$(GATE_UIDS="$R_UID $P_UID" gate_case "m-$m" "$ON" "$MAINREF" "$(cat "$WORK/m-$m.rules")" "$NVTABLE")" = 'NOTREADY yes yes no yes'
+  done
+  { cat "$WORK/nv.table"; echo '8.8.8.8/32'; } > "$WORK/t-extra.table"
+  grep -v 'fe80' "$WORK/nv.table" > "$WORK/t-short.table"
+  : > "$WORK/t-empty.table"
+  for t in extra short empty; do
+    expect_not "install table verifier refuses: $t" install_table_ok "$WORK/t-$t.table"
+    expect "gate refuses table: $t" test \
+      "$(GATE_UIDS="$R_UID $P_UID" gate_case "t-$t" "$ON" "$MAINREF" "$(cat "$WORK/live.rules")" "$(cat "$WORK/t-$t.table")")" = 'NOTREADY yes yes yes no'
+  done
+elif grep -qi 'permission\|operation not permitted' <<< "$(/sbin/pfctl -nvf "$WORK/standin.main" 2>&1)"; then
+  echo 'SKIP pfctl -nvf agreement checks (pfctl refused here; install --dry-run runs the same parse)'
+else
+  bad "pfctl -nvf does not parse the rendered anchor: $(/sbin/pfctl -nvf "$WORK/standin.main" 2>&1 | tail -n 3 | tr '\n' ' ')"
+fi
 
 echo "== profile shape"
 expect 'profile is default deny' grep -Fxq '(deny default)' "$PROFILE_SRC"
@@ -100,6 +253,7 @@ expect_not 'profile allow rules never mention another port' /bin/sh -c \
   "grep -E '^\\(allow network' '$PROFILE_SRC' | grep -Ev 'localhost:(8080|__RESEARCH_PROXY_PORT__|\\*)\"\\)\\)\$' | grep -q ."
 expect_not 'profile never allows Ollama 11434' /bin/sh -c "grep -E '^\\(allow' '$PROFILE_SRC' | grep -q 11434"
 expect_not 'profile allows no Keychain or securityd service' /bin/sh -c "grep -E '^\\(allow' '$PROFILE_SRC' | grep -Eiq 'keychain|securityd|SecurityServer'"
+expect_not 'profile allows nothing under the proxy program or its log' /bin/sh -c "grep -E '^\\(allow' '$PROFILE_SRC' | grep -q 'multica-research-proxy'"
 LAST_ALLOW=$(grep -n '^(allow' "$PROFILE_SRC" | tail -n 1 | cut -d: -f1)
 FIRST_HOME_DENY=$(grep -n '^(deny file-read\* file-write\* (require-all' "$PROFILE_SRC" | head -n 1 | cut -d: -f1)
 expect 'credential and home denies come after every allow (last match wins)' test "${FIRST_HOME_DENY:-0}" -gt "${LAST_ALLOW:-0}"
@@ -129,6 +283,28 @@ else
   bad "profile does not compile: $(head -c 300 "$WORK/sbx.err")"
 fi
 
+echo "== DNS: name lookups go through mDNSResponder, not the caller's own sockets"
+# The README's DNS decision (no pf pass for port 53) rests on this: a process
+# whose every IP socket is denied still resolves names, because libc asks
+# mDNSResponder over local IPC and mDNSResponder (its own account) sends the
+# queries. Runs only where sandbox-exec works and this machine resolves names.
+NOIP='(version 1)(allow default)(deny network-outbound (remote ip))'
+if ! /usr/bin/sandbox-exec -p "$NOIP" /usr/bin/true >/dev/null 2>&1; then
+  echo 'SKIP DNS claim (sandbox-exec refused here)'
+elif ! "$PY" -I -c 'import socket; socket.getaddrinfo("example.com", 443)' >/dev/null 2>&1; then
+  echo 'SKIP DNS claim (this machine resolves no public names right now)'
+else
+  expect 'a process with every IP socket denied still resolves a public name' /usr/bin/sandbox-exec -p "$NOIP" \
+    "$PY" -I -c 'import socket; assert socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)'
+  expect 'control: that same process cannot open an IP socket itself' /usr/bin/sandbox-exec -p "$NOIP" \
+    "$PY" -I -c 'import socket, sys
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3)
+except PermissionError:
+    sys.exit(0)
+sys.exit(1)'
+fi
+
 echo "== token hygiene"
 expect_not 'no script turns on xtrace' grep -nE '^[[:space:]]*set[[:space:]]+-[a-zA-Z]*x' "${SCRIPTS[@]}"
 expect 'enter-claude-token reads with a hidden prompt' grep -Fq "IFS= read -s -r -p 'Claude token (hidden): ' TOKEN" "$HERE/enter-claude-token.sh"
@@ -137,12 +313,13 @@ TOKEN_PRINTS=$(grep -nE '(echo|printf|logger|log|say|die|run)[[:space:]].*(\$TOK
 if [[ -z $TOKEN_PRINTS ]]; then ok 'no script prints or logs the token'; else bad "token may be printed: $TOKEN_PRINTS"; fi
 expect_not 'no token on an env/exec/sudo command line' grep -nE '(env|exec|sudo)[[:space:]].*(TOKEN|CLAUDE_CODE_OAUTH_TOKEN)=' "${CHECKED[@]}"
 expect_not 'no --token=VALUE or --token "$..." on argv' grep -nE -- '--token[= ]+["$]' "${CHECKED[@]}"
-expect 'setup logs in with the board token on stdin' grep -Fq 'multica login --token < "$TOKEN_TMP"' "$GRANDIN/setup-research-account.sh"
+expect 'setup logs in with the board token on stdin' grep -Fq 'multica login --token < "$TOKEN_TMP"' "$SETUP"
 OAUTH_LINES=$(grep -n 'CLAUDE_CODE_OAUTH_TOKEN' "$START_SRC" | grep -Ev "CLAUDE_CODE_OAUTH_TOKEN=''|IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < \"\\\$TOKEN_FILE\"|export CLAUDE_CODE_OAUTH_TOKEN\$|\\[\\[ -z \\\$CLAUDE_CODE_OAUTH_TOKEN|^[0-9]+:#" || true)
 if [[ -z $OAUTH_LINES ]]; then ok 'start step only reads, validates and exports the token'; else bad "unexpected token use in start step: $OAUTH_LINES"; fi
 EXEC_BLOCK=$(sed -n '/^exec "\$PY" -I -c "\$DROP_PY"/,$p' "$START_SRC")
 expect 'start step has the exec line' test -n "$EXEC_BLOCK"
 expect_not 'exec argv of the daemon never contains the token' grep -q TOKEN <<< "$EXEC_BLOCK"
+expect_not 'the proxy plist never names the token file or variable' grep -Eq '/usr/local/multica-research/etc|CLAUDE_CODE_OAUTH_TOKEN' "$PROXY_PLIST_SRC"
 
 echo "== start step: limits reader (interface 6 / 6a)"
 extract() { sed -n "/^read -r -d '' $1 <<'$1'/,/^$1\$/p" "$START_SRC" | sed '1d;$d'; }
@@ -231,6 +408,7 @@ expect 'kill runs before the token is read' before '/usr/bin/pkill -KILL -u "$U"
 expect 'kill runs before the daemon exec' before '/usr/bin/pkill -KILL -u "$U"' 'exec "$PY" -I -c "$DROP_PY"' "$START_SRC"
 expect 'kill wait is bounded' grep -Fq 'for ((i = 0; i < 20; i++)); do' "$START_SRC"
 expect 'start step refuses to start if any account process survives' grep -Fq '[[ $LEFT -eq 0 ]] || die' "$START_SRC"
+expect_not 'start step never kills the proxy account' grep -Eq 'pkill.*PROXY_U' "$START_SRC"
 KILL_LOG=$(grep -n 'log "leftover' "$START_SRC" || true)
 expect 'kill logs counts only' test "$(sed -E 's/\$(FOUND|LEFT|U)//g' <<< "$KILL_LOG" | grep -c '\$')" -eq 0
 expect 'pgrep and pkill are in the root-only check' grep -Fq '/usr/bin/sandbox-exec /usr/bin/pgrep /usr/bin/pkill ' "$START_SRC"
@@ -308,6 +486,18 @@ mkdir -p "$G"
   grep -v 'user 499' "$G/before" > "$G/research-lost"
   grep -vF 'anchor "multica-research" all' "$G/before" > "$G/research-ref-lost"
   grep -vF 'anchor "agent" all' "$G/before" > "$G/agent-ref-lost"
+  # The proxy account's rules and table reference inside the research anchor:
+  # this boundary's own change, not drift.
+  /usr/bin/awk '{ print } $0 == "### anchor multica-research rules" {
+    print "pass in quick on lo0 inet proto tcp from any to 127.0.0.1 port = 18999 user = 503 flags S/SA keep state"
+    print "block return out quick proto tcp from any to <research_proxy_private> user = 503"
+    print "pass out quick proto tcp from any to any port = 443 user = 503 flags S/SA keep state" }' "$G/before" > "$G/proxy-in-research"
+  # The same proxy pass anywhere else is drift.
+  /usr/bin/awk '{ print } $0 == "### main rules" { print "pass out quick proto tcp from any to any port = 443 user = 503 flags S/SA keep state" }' "$G/before" > "$G/proxy-in-main"
+  /usr/bin/awk '{ print } $0 == "### anchor agent rules" { print "pass out quick proto tcp from any to any port = 443 user = 503 flags S/SA keep state" }' "$G/before" > "$G/proxy-in-agent"
+  # A child anchor under multica-research (this boundary never makes one).
+  printf '%s\n' "${base[@]}" '### anchor multica-research/x rules' 'pass out quick all' '### anchor multica-research/x nat' > "$G/research-child"
+  /usr/bin/awk '{ print } $0 == "anchor \"multica-research\" all" { print "anchor \"multica-research/x\" all" }' "$G/before" > "$G/research-child-ref"
   ok_or_bad() { if "$@" >/dev/null 2>&1; then echo PASS; else echo FAIL; fi; }
   echo "compare-same $(ok_or_bad pf_compare "$G/before" "$G/same")"
   echo "compare-added $(ok_or_bad pf_compare "$G/before" "$G/added")"
@@ -320,6 +510,12 @@ mkdir -p "$G"
   echo "compare-rollback-removal $(ok_or_bad pf_compare "$G/before" "$G/pre-install")"
   echo "compare-main-dup $(ok_or_bad pf_compare "$G/before" "$G/main-dup")"
   echo "compare-agent-added $(ok_or_bad pf_compare "$G/before" "$G/agent-added")"
+  echo "compare-proxy-in-research $(ok_or_bad pf_compare "$G/before" "$G/proxy-in-research")"
+  echo "compare-proxy-install $(ok_or_bad pf_compare "$G/pre-install" "$G/proxy-in-research")"
+  echo "compare-proxy-in-main $(ok_or_bad pf_compare "$G/before" "$G/proxy-in-main")"
+  echo "compare-proxy-in-agent $(ok_or_bad pf_compare "$G/before" "$G/proxy-in-agent")"
+  echo "compare-research-child $(ok_or_bad pf_compare "$G/before" "$G/research-child")"
+  echo "compare-research-child-ref $(ok_or_bad pf_compare "$G/before" "$G/research-child-ref")"
   pf_compare "$G/before" "$G/agent-lost" > "$G/agent-lost.report" 2>&1 || true
   pf_compare "$G/before" "$G/main-swapped" > "$G/main-swapped.report" 2>&1 || true
   # Fake pfctl: "-f" flips a state file; with DRIFT=1 the reload drops the agent anchor's rule.
@@ -370,6 +566,12 @@ want_result 'pf_compare: the intended install addition (reference + research anc
 want_result 'pf_compare: the intended rollback removal is not drift' 'compare-rollback-removal PASS'
 want_result 'pf_compare: a repeated main rule is drift (duplicates counted)' 'compare-main-dup FAIL'
 want_result 'pf_compare: a rule added in another anchor is drift' 'compare-agent-added FAIL'
+want_result 'pf_compare: the proxy rules inside the research anchor are not drift' 'compare-proxy-in-research PASS'
+want_result 'pf_compare: installing the research anchor with the proxy rules is not drift' 'compare-proxy-install PASS'
+want_result 'pf_compare: a proxy-account rule in the main ruleset is drift' 'compare-proxy-in-main FAIL'
+want_result 'pf_compare: a proxy-account rule in another anchor is drift' 'compare-proxy-in-agent FAIL'
+want_result 'pf_compare: a child anchor under multica-research is drift' 'compare-research-child FAIL'
+want_result 'pf_compare: a main reference to a multica-research child anchor is drift' 'compare-research-child-ref FAIL'
 expect 'pf_compare names the changed section in plain words' grep -Fxq 'pf drift: the main rules section changed (4 rules before, 4 after)' "$G/main-swapped.report"
 expect 'pf_compare says the order changed' grep -Fq 'same rules, different order' "$G/main-swapped.report"
 want_result 'guarded reload without drift succeeds, no restore, marker written' 'guard-clean PASS kept marked'
@@ -382,9 +584,13 @@ want_result 'drift report names the anchor' 'drift-named PASS'
 echo "== fix 3: preflight, error trap, incomplete-receipt rollback"
 INSTALL=$HERE/install.sh
 expect 'install calls preflight before any change' test "$(grep -n '^preflight$' "$INSTALL" | cut -d: -f1)" -lt "$(line_of 'mark install-started' "$INSTALL")"
-expect 'preflight checks every shipped source file' grep -Fq 'SOURCES=(pf.anchor multica-research.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" pf-guard.sh rollback.sh)' "$INSTALL"
-for want in 'account $U missing' '$H must be owned by $U, mode 0700' 'Claude token file must exist' '/Library/LaunchDaemons, /etc/pf.anchors or /etc/pf.conf missing' 'current /etc/pf.conf does not parse' 'rendered start step does not parse'; do
+expect 'preflight checks every shipped source file' grep -Fq 'SOURCES=(pf.anchor multica-research.sb start-research-daemon.sh "$LABEL.plist" "$BOOT_LABEL.plist" "$PROXY_LABEL.plist" pf-guard.sh proxy-listen.sh rollback.sh)' "$INSTALL"
+for want in 'account $U missing' '$H must be owned by $U, mode 0700' 'Claude token file must exist' '/Library/LaunchDaemons, /etc/pf.anchors or /etc/pf.conf missing' 'current /etc/pf.conf does not parse' 'rendered start step does not parse' \
+            'account $PU missing' 'must have its own primary group $PU' '$PROXY_LOG_DIR must be a directory $PU:$PU 0750' 'something already listens on TCP port $PROXY_PORT' 'pf self-test: FAIL (table)'; do
   expect "preflight checks: $want" grep -Fq -- "$want" "$INSTALL"
+done
+for f in '"$PROXY_PY"' '"$PROXY_APP/research_proxy.py"' '"$PROXY_APP/open_web.py"' '"$PROXY_APP/egress_vendor/__init__.py"' '"$PROXY_APP/egress_vendor/tunnel_core.py"'; do
+  expect "preflight requires root-owned, not writable: $f" grep -Fq -- "$f" <<< "$(sed -n '/^preflight() {$/,/^}$/p' "$INSTALL")"
 done
 expect 'error trap is set right after install-started' before 'mark install-started' 'trap on_install_failure ERR' "$INSTALL"
 expect 'error trap is set before the first pf change' before 'trap on_install_failure ERR' 'run cp /etc/pf.conf "$PF_BACKUP"' "$INSTALL"
@@ -394,13 +600,21 @@ expect 'trap is dropped exactly once' test "$(grep -c 'trap - ERR INT TERM; fi' 
 for pair in 'mark anchor-file-written|run install -o root -g wheel -m 0644 "$WORK/pf.anchor" "$ANCHOR_FILE"' \
             'mark anchor-appended|cat >> /etc/pf.conf' \
             'mark boot-job-bootstrapped|run launchctl bootstrap system "$BOOT_PLIST"' \
+            'mark proxy-job-bootstrapped|run launchctl bootstrap system "$PROXY_PLIST"' \
             'mark daemon-job-bootstrapped|run launchctl bootstrap system "$DAEMON_PLIST"' \
             'printf '"'"'%s\n'"'"' "$dest" >> "$RECEIPT/files-installed.txt"|install -o root -g wheel -m "$mode" "$src" "$dest"'; do
   expect "receipt records before the change: ${pair%%|*}" before "${pair%%|*}" "${pair#*|}" "$INSTALL"
 done
-for want in 'confirm_service_loaded "$BOOT_LABEL" || fail_install' 'confirm_service_loaded "$LABEL" || fail_install' 'multica-research-rules-final.txt' 'main ruleset does not reference the multica-research anchor'; do
+expect 'the proxy is bootstrapped after the pf boot job' before 'run launchctl bootstrap system "$BOOT_PLIST"' 'run launchctl bootstrap system "$PROXY_PLIST"' "$INSTALL"
+expect 'the proxy is bootstrapped before the research daemon' before 'run launchctl bootstrap system "$PROXY_PLIST"' 'run launchctl bootstrap system "$DAEMON_PLIST"' "$INSTALL"
+expect 'install waits for the proxy to listen (loopback only, as its account) before the daemon' \
+  before 'proxy_wait_listening "$PROXY_PORT" "$PROXY_UID" "$PROXY_LISTEN_WAIT"' 'mark daemon-job-bootstrapped' "$INSTALL"
+expect 'proxy job re-checked not loaded right before its bootstrap' before 'require_not_loaded "$PROXY_LABEL"' 'mark proxy-job-bootstrapped' "$INSTALL"
+for want in 'confirm_service_loaded "$BOOT_LABEL" || fail_install' 'confirm_service_loaded "$LABEL" || fail_install' 'multica-research-rules-final.txt' 'main ruleset does not reference the multica-research anchor' \
+            'confirm_service_loaded "$PROXY_LABEL" || fail_install' 'proxy_listen_state "$PROXY_PORT" "$PROXY_UID"' "the proxy job's process does not run as \$PU" 'multica-research-table-final.txt'; do
   expect "verified before install-complete: $want" before "$want" 'mark install-complete' "$INSTALL"
 done
+expect 'install verifies the private table after the reload' grep -Fq 'verify_pf_table "$RECEIPT/multica-research-table.txt"' "$INSTALL"
 DRYOUT=$(bash "$INSTALL" --dry-run --proxy-port 18999 2>&1)
 expect 'install --dry-run runs preflight' grep -Eq '^preflight: (PASS|FAIL)' <<< "$DRYOUT"
 if grep -q '^preflight: FAIL' <<< "$DRYOUT"; then
@@ -408,13 +622,15 @@ if grep -q '^preflight: FAIL' <<< "$DRYOUT"; then
 else
   expect 'install --dry-run reaches install-started only after preflight PASS' test "$(grep -n '^preflight: PASS' <<< "$DRYOUT" | cut -d: -f1)" -lt "$(grep -n 'install-started' <<< "$DRYOUT" | head -n 1 | cut -d: -f1)"
 fi
+expect 'preflight refuses while any research job is loaded (boot job, proxy, daemon)' grep -Fq 'for f in "$BOOT_LABEL" "$PROXY_LABEL" "$LABEL"; do' "$INSTALL"
 expect 'preflight refuses while either research job is loaded' grep -Fq 'preflight_fail "system/$f is loaded; run' "$INSTALL"
 expect 'the loaded-job refusal is in preflight (before any receipt)' before 'preflight_fail "system/$f is loaded; run' 'run install -d -o root -g wheel -m 0700 "$RECEIPT"' "$INSTALL"
 expect_not 'install never boots out a job' grep -Eq '^[^#]*launchctl bootout' "$INSTALL"
 expect_not 'install has no booted-out markers' grep -Fq 'booted-out' "$INSTALL"
 expect 'boot job re-checked not loaded right before its bootstrap' before 'require_not_loaded "$BOOT_LABEL"' 'mark boot-job-bootstrapped' "$INSTALL"
 expect 'daemon job re-checked not loaded right before its bootstrap' before 'require_not_loaded "$LABEL"' 'mark daemon-job-bootstrapped' "$INSTALL"
-expect 'README tells the operator to roll back before a reinstall' grep -Fq 'refuses to run while either research job is' "$HERE/README.md"
+expect 'install creates the proxy launchd log owned by the proxy account inside the root-owned log dir' grep -Fq 'install -o $PU -g $PU -m 0640 /dev/null "$PROXY_OUT_LOG"' "$INSTALL"
+expect 'README tells the operator to roll back before a reinstall' grep -Fq 'refuses to run while any research job is' "$HERE/README.md"
 RB_SRC=$HERE/rollback.sh
 rb_dry() { bash "$RB_SRC" --dry-run --receipt "$1" 2>&1; }
 R=$WORK/receipts
@@ -426,20 +642,29 @@ expect_not 'incomplete, nothing recorded: no bootout' grep -Fq 'bootout' <<< "$O
 expect_not 'incomplete, nothing recorded: no pf change' grep -Eq 'pf.conf|pfctl' <<< "$OUT"
 expect 'incomplete, nothing recorded: daemon left as it was' grep -Fq 'left as it was before this attempt' <<< "$OUT"
 for m in install-started anchor-file-written anchor-appended pf-reload-started boot-job-bootstrapped; do : > "$R/full/$m"; done
-printf '%s\n' /usr/local/multica-research/multica-research.sb /usr/local/multica-research/bin/start-research-daemon.sh /etc/passwd > "$R/full/files-installed.txt"
+printf '%s\n' /usr/local/multica-research/multica-research.sb /usr/local/multica-research/bin/start-research-daemon.sh /etc/passwd \
+  /Library/LaunchDaemons/com.markhomer.multica-research-proxy.plist > "$R/full/files-installed.txt"
 : > "$R/full/prev.multica-research.sb"
 printf 'pf enabled\nToken : 18446744073709551\n' > "$R/full/pf-enable-token.txt"
 OUT=$(rb_dry "$R/full")
 expect 'incomplete: boots out only the job this attempt bootstrapped' grep -Fq 'bootout system/com.markhomer.pf-multica-research (this attempt' <<< "$OUT"
 expect_not 'incomplete: leaves the daemon job alone when not recorded' grep -Fq 'bootout system/com.markhomer.multica-research-daemon' <<< "$OUT"
+expect_not 'incomplete: leaves the proxy job alone when not recorded' grep -Fq 'bootout system/com.markhomer.multica-research-proxy' <<< "$OUT"
 expect 'incomplete: restores a replaced file' grep -Fq "cp -p $R/full/prev.multica-research.sb /usr/local/multica-research/multica-research.sb" <<< "$OUT"
 expect 'incomplete: removes a file it added' grep -Fq 'rm -f /usr/local/multica-research/bin/start-research-daemon.sh' <<< "$OUT"
+expect 'incomplete: removes the proxy plist it added' grep -Fq 'rm -f /Library/LaunchDaemons/com.markhomer.multica-research-proxy.plist' <<< "$OUT"
 expect 'incomplete: ignores a path it never installs' grep -Fq 'ignoring unexpected path in files-installed.txt: /etc/passwd' <<< "$OUT"
 expect_not 'incomplete: never removes an unexpected path' grep -Fq 'rm -f /etc/passwd' <<< "$OUT"
 expect 'incomplete: removes its pf.conf stanza' grep -Fq 'remove the four multica-research lines' <<< "$OUT"
 expect 'incomplete: removes the anchor file it wrote' grep -Fq 'rm -f /etc/pf.anchors/multica-research' <<< "$OUT"
 expect 'incomplete: reloads pf through the guard' grep -Fq 'guarded reload:' <<< "$OUT"
+expect 'incomplete: flushes the anchor tables too' grep -Fq 'pfctl -a multica-research -F Tables' <<< "$OUT"
 expect 'incomplete: releases its pf enable reference' grep -Fq 'pfctl -X 18446744073709551' <<< "$OUT"
+mkdir -p "$R/proxy"
+for m in install-started boot-job-bootstrapped proxy-job-bootstrapped; do : > "$R/proxy/$m"; done
+OUT=$(rb_dry "$R/proxy")
+expect 'incomplete: boots out the proxy job this attempt bootstrapped' grep -Fq 'bootout system/com.markhomer.multica-research-proxy (this attempt' <<< "$OUT"
+expect 'incomplete: says the proxy was stopped' grep -Fq 'research proxy: stopped' <<< "$OUT"
 : > "$R/restored/install-started"; : > "$R/restored/anchor-appended"; : > "$R/restored/pf-reload-started"; : > "$R/restored/pf-restored"
 OUT=$(rb_dry "$R/restored")
 expect 'incomplete: no second pf change after install restored pf' grep -Fq 'no pf change here' <<< "$OUT"
@@ -450,78 +675,183 @@ expect 'complete receipt: full rollback mode' grep -Fq 'rollback mode: complete'
 expect 'complete receipt: reloads pf through the guard' grep -Fq 'guarded reload:' <<< "$OUT"
 expect 'complete: checks the anchor file is still what the install wrote' grep -Fq "cmp /etc/pf.anchors/multica-research $R/complete/pf.anchor.rendered" <<< "$OUT"
 expect 'complete: removes an anchor file the install created' grep -Fq 'rm -f /etc/pf.anchors/multica-research' <<< "$OUT"
+expect 'complete: boots out the proxy job' grep -Fq 'bootout system/com.markhomer.multica-research-proxy' <<< "$OUT"
+expect 'complete: removes the proxy plist' grep -Fq 'rm -f /Library/LaunchDaemons/com.markhomer.multica-research-proxy.plist' <<< "$OUT"
+expect 'complete: stops the daemon before the proxy' test \
+  "$(grep -n 'bootout system/com.markhomer.multica-research-daemon' <<< "$OUT" | cut -d: -f1)" -lt "$(grep -n 'bootout system/com.markhomer.multica-research-proxy' <<< "$OUT" | cut -d: -f1)"
 mkdir -p "$R/complete-prior"
 for m in install-started install-complete anchor-appended anchor-file-written anchor-before; do : > "$R/complete-prior/$m"; done
 OUT=$(rb_dry "$R/complete-prior")
 expect 'complete: puts back a pre-existing anchor file' grep -Fq "install -o root -g wheel -m 0644 $R/complete-prior/anchor-before /etc/pf.anchors/multica-research" <<< "$OUT"
 expect_not 'complete: never deletes a pre-existing anchor file' grep -Fq 'rm -f /etc/pf.anchors/multica-research' <<< "$OUT"
-expect 'complete: the anchor check runs before any change' before 'cmp -s "$ANCHOR_FILE" "$RECEIPT/pf.anchor.rendered"' '  # Stop the daemon first, then remove its start step, profile and plist.' "$RB_SRC"
+expect 'complete: the anchor check runs before any change' before 'cmp -s "$ANCHOR_FILE" "$RECEIPT/pf.anchor.rendered"' '  # Stop the daemon first, then the proxy (with the agent stopped nothing' "$RB_SRC"
 expect 'complete: a changed anchor file stops rollback before any change' grep -Fq 'rollback stopped before any change: $ANCHOR_FILE is not the file this install wrote' "$RB_SRC"
 expect 'default receipt skips rolled-back installs' grep -Fq '! -f $candidate/rolled-back' "$RB_SRC"
+expect_not 'rollback never deletes an account or the proxy program' grep -Eq '^[^#]*(dscl|sysadminctl|rm -rf? [^ ]*multica-research-proxy)' "$RB_SRC"
 
 echo "== boot order: start step waits for the pf wall"
 expect 'gate wait is bounded by fixed constants' grep -Fxq 'PF_WAIT_SECONDS=60' "$START_SRC"
 expect 'gate polls on a fixed interval' grep -Fxq 'PF_POLL_SECONDS=2' "$START_SRC"
 expect 'gate uses the fixed pfctl path' grep -Fxq 'PFCTL=/sbin/pfctl' "$START_SRC"
 expect 'pfctl and id are in the root-only check' grep -Fq '/usr/bin/pkill /usr/bin/id "$PFCTL"; do' "$START_SRC"
-expect 'gate runs after the process sweep' before '/usr/bin/pkill -KILL -u "$U"' 'until pf_wall_ready "$RESEARCH_UID"; do' "$START_SRC"
-expect 'gate runs before the token is read' before 'until pf_wall_ready "$RESEARCH_UID"; do' 'IFS= read -r CLAUDE_CODE_OAUTH_TOKEN' "$START_SRC"
-expect 'gate runs before the daemon exec' before 'until pf_wall_ready "$RESEARCH_UID"; do' 'exec "$PY" -I -c "$DROP_PY"' "$START_SRC"
+expect 'gate runs after the process sweep' before '/usr/bin/pkill -KILL -u "$U"' 'until pf_wall_ready "$RESEARCH_UID" "$PROXY_UID"; do' "$START_SRC"
+expect 'gate runs before the token is read' before 'until pf_wall_ready "$RESEARCH_UID" "$PROXY_UID"; do' 'IFS= read -r CLAUDE_CODE_OAUTH_TOKEN' "$START_SRC"
+expect 'gate runs before the daemon exec' before 'until pf_wall_ready "$RESEARCH_UID" "$PROXY_UID"; do' 'exec "$PY" -I -c "$DROP_PY"' "$START_SRC"
 expect 'gate checks pf is enabled' grep -Fq '"$PFCTL" -s info' "$START_SRC"
 expect 'gate checks the main ruleset reference' grep -Fq '"$PFCTL" -sr 2>/dev/null' "$START_SRC"
 expect 'gate checks the research anchor rules' grep -Fq '"$PFCTL" -a "$PF_ANCHOR" -sr' "$START_SRC"
+expect 'gate checks the private table' grep -Fq '"$PFCTL" -a "$PF_ANCHOR" -t "$PF_TABLE" -T show' "$START_SRC"
+expect 'gate requires the exact slot sequence' grep -Fxq "PF_SLOTS='research-8080 research-proxy research-block-tcp research-block-udp proxy-listener proxy-private-block proxy-443 proxy-block-tcp proxy-block-udp'" "$START_SRC"
 expect 'gate refuses with one plain line and a non-zero exit' grep -Fq 'die "pf wall not ready after ${PF_WAIT_SECONDS}s (pf enabled: $PF_ENABLED;' "$START_SRC"
+expect 'gate log line names the private table' grep -Fq 'private table as expected: $PF_NETS)"' "$START_SRC"
+expect 'gate refuses when the proxy account is missing' grep -Fq 'PROXY_UID=$(/usr/bin/id -u "$PROXY_U") || die' "$START_SRC"
 expect 'proof checks the installed start step has the gate' grep -Fq "grep -Fxq 'PF_WAIT_SECONDS=60' \"\$START\"" "$PROOF"
 expect 'proof checks the last start found the wall ready' grep -Fq 'last daemon start found the pf wall ready' "$PROOF"
 POB=$(sed -n '/^## pf at boot$/,/^## /p' "$README")
-for want in '60 seconds' 'runner-offline Desk card' '30 minutes' 'KeepAlive'; do
+for want in '60 seconds' 'runner-offline Desk card' '30 minutes' 'KeepAlive' 'private table as expected'; do
   expect "README pf at boot names: $want" grep -Fq -- "$want" <<< "$POB"
 done
-GATE_FN=$(sed -n '/^pf_wall_ready() {$/,/^}$/p' "$WORK/start-research-daemon.sh")
-expect 'gate function extracted from the rendered start step' test -n "$GATE_FN"
-GT=$WORK/gate
-mkdir -p "$GT"
-cat > "$GT/pfctl" <<'FAKE'
-#!/bin/bash
-case "$*" in
-  "-s info") cat "$GATE_DIR/info" ;;
-  "-sr") cat "$GATE_DIR/main" ;;
-  "-a multica-research -sr") [[ -f $GATE_DIR/rules ]] || exit 1; cat "$GATE_DIR/rules" ;;
-  *) exit 1 ;;
-esac
-FAKE
-chmod +x "$GT/pfctl"
-gate_case() {
-  # name info main rules-file-content ; prints "<name> READY|NOTREADY <enabled> <referenced> <rules>"
-  local name=$1 dir=$GT/$1
-  mkdir -p "$dir"
-  printf '%s\n' "$2" > "$dir/info"
-  printf '%s\n' "$3" > "$dir/main"
-  if [[ $4 != NOFILE ]]; then printf '%s\n' "$4" > "$dir/rules"; fi
-  GATE_DIR=$dir bash -c 'set -euo pipefail; PFCTL=$1; PF_ANCHOR=multica-research; PROXY_PORT=18999; eval "$2"
-    if pf_wall_ready 502; then r=READY; else r=NOTREADY; fi; echo "$r $PF_ENABLED $PF_REFERENCED $PF_RULES"' sh "$GT/pfctl" "$GATE_FN" 2>&1
-}
-ON='Status: Enabled for 0 days 00:00:05           Debug: Urgent'
-OFF='Status: Disabled for 0 days 00:00:00         Debug: Urgent'
-MAINREF=$'scrub-anchor "com.apple/*" all fragment reassemble\nanchor "com.apple/*" all\nanchor "multica-research" all'
 P1='pass out quick inet proto tcp from any to 127.0.0.1 port = 8080 user = 502 flags S/SA keep state'
 P2='pass out quick inet proto tcp from any to 127.0.0.1 port = 18999 user = 502 flags S/SA keep state'
 B1='block return out quick proto tcp all user = 502'
 B2='block return out quick proto udp all user = 502'
-GOOD="$P1"$'\n'"$P2"$'\n'"$B1"$'\n'"$B2"
+X1='pass in quick on lo0 inet proto tcp from any to 127.0.0.1 port = 18999 user = 503 flags S/SA keep state'
+X2='block return out quick proto tcp from any to <research_proxy_private> user = 503'
+X3='pass out quick proto tcp from any to any port = 443 user = 503 flags S/SA keep state'
+X4='block return out quick proto tcp all user = 503'
+X5='block return out quick proto udp all user = 503'
+RESEARCH4="$P1"$'\n'"$P2"$'\n'"$B1"$'\n'"$B2"
+PROXY5="$X1"$'\n'"$X2"$'\n'"$X3"$'\n'"$X4"$'\n'"$X5"
+GOOD="$RESEARCH4"$'\n'"$PROXY5"
 gate_expect() { local name=$1 want=$2; shift 2; expect "gate: $name -> $want" test "$(gate_case "$name" "$@")" = "$want"; }
-gate_expect ready 'READY yes yes yes' "$ON" "$MAINREF" "$GOOD"
-gate_expect pf-disabled 'NOTREADY no yes yes' "$OFF" "$MAINREF" "$GOOD"
-gate_expect no-reference 'NOTREADY yes no yes' "$ON" 'anchor "com.apple/*" all' "$GOOD"
-gate_expect child-reference-only 'NOTREADY yes no yes' "$ON" 'anchor "multica-research/x" all' "$GOOD"
-gate_expect anchor-unreadable 'NOTREADY yes yes no' "$ON" "$MAINREF" NOFILE
-gate_expect anchor-empty 'NOTREADY yes yes no' "$ON" "$MAINREF" ''
-gate_expect extra-rule 'NOTREADY yes yes no' "$ON" "$MAINREF" "$GOOD"$'\npass out quick all'
-gate_expect duplicate-rule 'NOTREADY yes yes no' "$ON" "$MAINREF" "$GOOD"$'\n'"$B2"
-gate_expect missing-udp-block 'NOTREADY yes yes no' "$ON" "$MAINREF" "$P1"$'\n'"$P2"$'\n'"$B1"
-gate_expect wrong-proxy-port 'NOTREADY yes yes no' "$ON" "$MAINREF" "$P1"$'\n'"${P2/18999/18998}"$'\n'"$B1"$'\n'"$B2"
-gate_expect other-uid 'NOTREADY yes yes no' "$ON" "$MAINREF" "${GOOD//= 502/= 501}"
-gate_expect pass-other-host 'NOTREADY yes yes no' "$ON" "$MAINREF" "${P1/127.0.0.1/10.0.0.1}"$'\n'"$P2"$'\n'"$B1"$'\n'"$B2"
+gate_expect ready 'READY yes yes yes yes' "$ON" "$MAINREF" "$GOOD"
+gate_expect pf-disabled 'NOTREADY no yes yes yes' "$OFF" "$MAINREF" "$GOOD"
+gate_expect no-reference 'NOTREADY yes no yes yes' "$ON" 'anchor "com.apple/*" all' "$GOOD"
+gate_expect child-reference-only 'NOTREADY yes no yes yes' "$ON" 'anchor "multica-research/x" all' "$GOOD"
+gate_expect anchor-unreadable 'NOTREADY yes yes no yes' "$ON" "$MAINREF" NOFILE
+gate_expect anchor-empty 'NOTREADY yes yes no yes' "$ON" "$MAINREF" ''
+gate_expect extra-rule 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$GOOD"$'\npass out quick all'
+gate_expect duplicate-rule 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$GOOD"$'\n'"$B2"
+gate_expect missing-udp-block 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$P1"$'\n'"$P2"$'\n'"$B1"$'\n'"$PROXY5"
+gate_expect wrong-proxy-port 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$P1"$'\n'"${P2/18999/18998}"$'\n'"$B1"$'\n'"$B2"$'\n'"$PROXY5"
+gate_expect other-uid 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "${GOOD//= 502/= 501}"
+gate_expect pass-other-host 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "${P1/127.0.0.1/10.0.0.1}"$'\n'"$P2"$'\n'"$B1"$'\n'"$B2"$'\n'"$PROXY5"
+gate_expect research-only 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"
+gate_expect proxy-443-before-private 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"$'\n'"$X1"$'\n'"$X3"$'\n'"$X2"$'\n'"$X4"$'\n'"$X5"
+gate_expect proxy-rules-first 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$PROXY5"$'\n'"$RESEARCH4"
+gate_expect proxy-other-uid 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"$'\n'"${PROXY5//= 503/= 504}"
+gate_expect proxy-as-research-uid 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"$'\n'"${PROXY5//= 503/= 502}"
+gate_expect proxy-pass-port-80 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"$'\n'"$X1"$'\n'"$X2"$'\n'"${X3/= 443/= 80}"$'\n'"$X4"$'\n'"$X5"
+gate_expect proxy-listener-other-port 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"$'\n'"${X1/18999/18998}"$'\n'"$X2"$'\n'"$X3"$'\n'"$X4"$'\n'"$X5"
+gate_expect proxy-private-other-table 'NOTREADY yes yes no yes' "$ON" "$MAINREF" "$RESEARCH4"$'\n'"$X1"$'\n'"${X2/research_proxy_private/other_table}"$'\n'"$X3"$'\n'"$X4"$'\n'"$X5"
+gate_expect table-unreadable 'NOTREADY yes yes yes no' "$ON" "$MAINREF" "$GOOD" NOFILE
+gate_expect table-empty 'NOTREADY yes yes yes no' "$ON" "$MAINREF" "$GOOD" ''
+gate_expect table-extra 'NOTREADY yes yes yes no' "$ON" "$MAINREF" "$GOOD" "$GOODTABLE"$'\n   8.8.8.8'
+gate_expect table-short 'NOTREADY yes yes yes no' "$ON" "$MAINREF" "$GOOD" "$(grep -v fe80 <<< "$GOODTABLE")"
+
+echo "== proxy listener check (fake lsof)"
+LS=$WORK/lsof
+mkdir -p "$LS"
+cat > "$LS/lsof" <<'FAKE'
+#!/bin/bash
+[[ "$*" == "-nP -iTCP:18999 -sTCP:LISTEN -Fun" ]] || exit 2
+[[ -f $LSOF_FIXTURE ]] || exit 1
+cat "$LSOF_FIXTURE"
+FAKE
+chmod +x "$LS/lsof"
+printf 'p100\nu503\nf5\nn127.0.0.1:18999\n' > "$LS/ok"
+printf 'p100\nu503\nf5\nn127.0.0.1:18999\np101\nu503\nf6\nn127.0.0.1:18999\n' > "$LS/ok2"
+printf 'p100\nu503\nf5\nn*:18999\n' > "$LS/wildcard"
+printf 'p100\nu502\nf5\nn127.0.0.1:18999\n' > "$LS/otheruid"
+printf 'p100\nu503\nf5\nn127.0.0.1:18999\nf6\nn[::1]:18999\n' > "$LS/v6too"
+printf 'p100\nu503\nf5\nn192.168.1.5:18999\n' > "$LS/lan"
+listen_state() {
+  ( source "$HERE/proxy-listen.sh"; PROXY_LSOF=$LS/lsof; LSOF_FIXTURE=$LS/$1 proxy_listen_state 18999 503 ) 2>/dev/null | cut -d: -f1
+}
+while read -r name want; do
+  expect "listener $name -> $want" test "$(listen_state "$name")" = "$want"
+done <<'CASES'
+ok ok
+ok2 ok
+missing none
+wildcard wrong
+otheruid wrong
+v6too wrong
+lan wrong
+CASES
+expect 'listener wait gives up after its limit' test "$( ( source "$HERE/proxy-listen.sh"; PROXY_LSOF=$LS/lsof; LSOF_FIXTURE=$LS/missing proxy_wait_listening 18999 503 0 ) 2>/dev/null)" = none
+expect 'proxy-listen.sh uses the fixed lsof path' grep -Fxq 'PROXY_LSOF=/usr/sbin/lsof' "$HERE/proxy-listen.sh"
+
+echo "== proof: proxy checks"
+expect 'proof sources the listener check' grep -Fq 'source "$HERE/proxy-listen.sh"' "$PROOF"
+expect 'proof requires the proxy to listen only on loopback, as its account' grep -Fq 'LISTEN_STATE=$(proxy_listen_state "$PROXY_PORT" "$PROXY_UID" || true)' "$PROOF"
+expect 'proof checks the proxy job runs as the proxy account' grep -Fq 'pass "proxy runs as $PU (pid $PROXY_PID)"' "$PROOF"
+expect 'proof counts any HTTP status from api.anthropic.com as reachable' grep -Fq '[1-5][0-9][0-9]) pass "sandbox+pf reaches Anthropic API through the proxy' "$PROOF"
+REFUSED_TARGETS=$(awk '/^  proxy_refused / { print $NF }' "$PROOF")
+for target in 127.0.0.1:8080 homer-studio:8760 '"$LAN_HOST:443"' 100.100.100.100:443 127.0.0.1:443 localhost:443 homer-studio:443; do
+  expect "proof requires a CONNECT refusal for $target" grep -Fxq -- "$target" <<< "$REFUSED_TARGETS"
+done
+expect 'proof passes a refusal only on the 403 policy answer' grep -Fq '403) pass "$name (CONNECT answered 403)" ;;' "$PROOF"
+expect 'proof sends canary credentials with the plain HTTP probe' grep -Fq -- "-H 'Authorization: Bearer \$CANARY' -H 'Cookie: proof=\$CANARY'" "$PROOF"
+expect 'proof fails on Authorization or Cookie strings in the proxy log' grep -Fq "grep -Eiq 'authorization|cookie' \"\$PROXY_LOG\"" "$PROOF"
+expect 'proof fails on the canary in the proxy log' grep -Fq 'grep -Fq "$CANARY" "$PROXY_LOG"' "$PROOF"
+sed 's/^  PROXY_LOG_JSON=/PROXY_LOG_JSON=/' "$PROOF" > "$WORK/proof.unindented"
+PROXY_LOG_JSON=$(extract_sq PROXY_LOG_JSON "$WORK/proof.unindented")
+expect 'proof log-line checker extracted and compiles' "$PY" -I -c 'import sys; assert sys.argv[1]; compile(sys.argv[1], "log", "exec")' "$PROXY_LOG_JSON"
+printf '{"host":"example.com","port":443,"decision":"allowed"}\n\n{"host":"100.100.100.100","port":443}\n' > "$WORK/good.jsonl"
+printf '{"host":"example.com"}\nGET http://example.com/ HTTP/1.1\n[1]\n' > "$WORK/bad.jsonl"
+expect 'log-line checker: JSON objects only -> 0' test "$("$PY" -I -c "$PROXY_LOG_JSON" "$WORK/good.jsonl")" = 0
+expect 'log-line checker: counts non-object lines' test "$("$PY" -I -c "$PROXY_LOG_JSON" "$WORK/bad.jsonl")" = 2
+expect 'proof checks the proxy account under pf alone (private block before 443)' grep -Fq "check_denied 'pf denies the proxy account 127.0.0.1:443 (private block before the 443 pass)' as_proxy" "$PROOF"
+expect 'proof checks the proxy account has no direct DNS' grep -Fq "check_denied 'pf denies the proxy account direct DNS (UDP 53 to 1.1.1.1)' as_proxy" "$PROOF"
+expect 'proof checks the proxy account still resolves names' grep -Fq "check 'proxy account resolves public names (through mDNSResponder, not its own sockets)' success as_proxy" "$PROOF"
+expect 'proof checks all nine anchor rules in order' grep -Fq "check 'pf anchor rules are the shipped nine, in order (private block before the 443 pass)' success pf_in_order" "$PROOF"
+expect 'proof checks the private table contents' grep -Fq 'pfctl -a multica-research -t "$PF_TABLE" -T show' "$PROOF"
+expect 'proof proxy lines stay INCONCLUSIVE only when the proxy plist is absent' grep -Fq 'if [[ ! -f $PROXY_PLIST ]]; then' "$PROOF"
+expect 'proof kills its temporary 443 listener on exit' grep -Fq 'if [[ -n $LISTENER_PID ]]; then kill "$LISTENER_PID"' "$PROOF"
+
+echo "== setup: the proxy account and program"
+expect 'setup refuses when python3.14 is missing, before any change' before '[[ -x $PYBASE ]] || { echo "refusing:' 'dseditgroup -o create -r "Multica research agent' "$SETUP"
+expect 'setup checks every staged proxy file before any change' before 'missing $STAGE/proxy/$f (or a symlink)' 'dseditgroup -o create -r "Multica research agent' "$SETUP"
+expect 'setup compiles the staged proxy files before any change' before 'does not compile with Python' 'dseditgroup -o create -r "Multica research agent' "$SETUP"
+expect 'setup stages exactly the four proxy files' grep -Fxq 'PROXY_FILES=(research_proxy.py open_web.py egress_vendor/__init__.py egress_vendor/tunnel_core.py)' "$SETUP"
+for want in 'dscl . -create /Users/$PU UserShell /usr/bin/false' 'dscl . -create /Users/$PU NFSHomeDirectory /var/empty' \
+            "dscl . -create /Users/\$PU Password '*'" 'dscl . -create /Users/$PU IsHidden 1' 'dscl . -create /Users/$PU PrimaryGroupID "$PGID"' \
+            'dseditgroup -o create -r "Multica research wall proxy (Grandin v0.8)" $PG' \
+            'for grp in staff admin com.apple.access_ssh $G; do' \
+            'install -o root -g wheel -m 644 "$STAGE/proxy/$f" "$NEW/$f"' \
+            '"$PYBASE" -I -m venv --copies --clear --without-pip "$VENV"' \
+            'chown -R root:wheel "$VENV"' \
+            'install -d -o $PU -g $PG -m 750 $PROXY_LOG_DIR' \
+            'install -o root -g wheel -m 644 "$PROXY_ROOT/python-version.txt.tmp" "$PROXY_ROOT/python-version.txt"' \
+            'PYBASE=/opt/homebrew/bin/python3.14' 'APP=$PROXY_ROOT/app' 'VENV=$PROXY_ROOT/venv'; do
+  expect "setup: $want" grep -Fq -- "$want" "$SETUP"
+done
+expect 'setup makes the proxy account with dscl only (sysadminctl only for the agent account)' test "$(grep -c 'sysadminctl -addUser' "$SETUP")" -eq 1
+expect_not 'setup never gives the proxy account a home directory' grep -Eq 'createhomedir.*\$PU|chown[^#]*\$PU[^#]*/var/empty' "$SETUP"
+expect 'setup proves the proxy account cannot write its program' grep -Fq 'probe_proxy "write the proxy program"' "$SETUP"
+expect 'setup proves the proxy account cannot read the research home' grep -Fq 'probe_proxy "list the research home"' "$SETUP"
+expect 'setup proves the proxy account has no password login' grep -Fq 'ABSENT $PU password login' "$SETUP"
+PF_LIST=$("${PY}" -I -c 'import sys; print(" ".join(["a/" + f for f in sys.argv[1:]]))' research_proxy.py open_web.py egress_vendor/__init__.py egress_vendor/tunnel_core.py)
+expect 'setup prefix expansion yields the four staged paths (bash 3.2)' test \
+  "$(bash -c 'PROXY_FILES=(research_proxy.py open_web.py egress_vendor/__init__.py egress_vendor/tunnel_core.py); STAGE=a; echo "${PROXY_FILES[@]/#/$STAGE/}"')" = "$PF_LIST"
+
+echo "== README: proxy, DNS decision and operator sequence"
+expect 'README has the research wall proxy section' grep -Fxq '## Research wall proxy' "$README"
+PROXY_DOC=$(sed -n '/^## Research wall proxy$/,/^## /p' "$README")
+for want in 'multica-research-proxy' '/var/empty' 'python3.14' 'KeepAlive' 'mDNSResponder' '100.100.100.100' '403' 'egress.jsonl' 'pass in quick on lo0'; do
+  expect "proxy section names: $want" grep -Fq -- "$want" <<< "$PROXY_DOC"
+done
+SEQ=$(sed -n '/^## Operator sequence/,/^## /p' "$README")
+for want in 'proxy/' 'research_proxy.py' 'setup-research-account.sh' 'token revocation playbook' 'install.sh' 'proof-test.sh'; do
+  expect "operator sequence names: $want" grep -Fqi -- "$want" <<< "$SEQ"
+done
+expect 'operator sequence: setup, then token playbook, then install, then proof' test \
+  "$(grep -n 'setup-research-account.sh /Users' <<< "$SEQ" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'token revocation playbook' <<< "$SEQ" | tail -n1 | cut -d: -f1)"
+CM=$(sed -n '/^## Change management$/,/^## /p' "$README")
+for want in 'TASK-81' 'TASK-82' 're-stage' 'setup-research-account.sh' 'com.markhomer.multica-research-proxy'; do
+  expect "change management names: $want" grep -Fq -- "$want" <<< "$CM"
+done
 
 echo "== fix 4: task-token proof"
 expect 'proof takes --task-token-check' grep -Fq -- '--task-token-check) TASK_TOKEN_RESULT=$2 ;;' "$PROOF"
