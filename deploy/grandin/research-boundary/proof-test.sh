@@ -1,0 +1,434 @@
+#!/bin/bash
+# Proof test for the research agent's wall (spec v0.8 section 13, Boundary).
+# Prints PASS / FAIL / INCONCLUSIVE per check. Every denial runs a positive
+# control outside the denying layer first; a failed control is INCONCLUSIVE.
+# Probes run as multica-research under the installed profile, like the daemon.
+#
+#   sudo bash proof-test.sh --main-room MAIN_ROOM_ID --research-room RESEARCH_ROOM_ID \
+#     [--agent-id RESEARCH_AGENT_ID] [--owner-user mark] [--lan-target HOST:PORT] [--postgres-port 5432]
+#
+# Exit 0: all PASS. Exit 1: any FAIL. Exit 3: no FAIL but some INCONCLUSIVE
+# (for example the proxy is not installed yet). Go-live needs exit 0.
+set -euo pipefail
+
+usage() {
+  echo 'usage: sudo bash proof-test.sh --main-room ID --research-room ID [--agent-id ID] [--owner-user USER] [--lan-target HOST:PORT] [--postgres-port N]' >&2
+  exit 2
+}
+MAIN_ROOM='' RESEARCH_ROOM='' AGENT_ID='' OWNER_USER=mark LAN_TARGET='' PG_PORT=5432
+while [[ $# -gt 0 ]]; do
+  [[ $# -ge 2 ]] || usage
+  case "$1" in
+    --main-room) MAIN_ROOM=$2 ;;
+    --research-room) RESEARCH_ROOM=$2 ;;
+    --agent-id) AGENT_ID=$2 ;;
+    --owner-user) OWNER_USER=$2 ;;
+    --lan-target) LAN_TARGET=$2 ;;
+    --postgres-port) PG_PORT=$2 ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ $EUID -eq 0 ]] || { echo 'run with sudo' >&2; exit 1; }
+id_ok() { [[ $1 =~ ^[A-Za-z0-9-]+$ ]]; }
+id_ok "$MAIN_ROOM" && id_ok "$RESEARCH_ROOM" || usage
+[[ -z $AGENT_ID ]] || id_ok "$AGENT_ID" || usage
+[[ $MAIN_ROOM != "$RESEARCH_ROOM" ]] || { echo 'main and research room must differ' >&2; exit 2; }
+[[ $PG_PORT =~ ^[0-9]+$ ]] || usage
+[[ $OWNER_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || usage
+
+U=multica-research
+H=/Users/$U
+WORKROOT=$H/multica_workspaces
+ROOT=/usr/local/multica-research
+BIN=$ROOT/bin
+PROFILE=$ROOT/multica-research.sb
+START=$BIN/start-research-daemon.sh
+TOKEN_DIR=$ROOT/etc
+TOKEN_FILE=$TOKEN_DIR/claude-token
+LABEL=com.markhomer.multica-research-daemon
+DAEMON_PLIST=/Library/LaunchDaemons/$LABEL.plist
+START_LOG_DIR=/Library/Logs/multica-research
+RECEIPT_ROOT=/var/root/multica-research-boundary-receipts
+DAEMON_LOG=$H/.multica/daemon.log
+DAEMON_STDERR=$H/.multica/research-daemon.err.log
+IN_FORCE=/Users/mark/.local/state/multica-ops/research-minutes-in-force.json
+PY=/usr/bin/python3
+RESEARCH_UID=$(id -u $U)
+RESEARCH_GID=$(id -g $U)
+PROXY_PORT=$(sed -n 's/^PROXY_PORT=\([0-9][0-9]*\)$/\1/p' "$START")
+RESEARCH_TMP=$(sed -n 's/^RESEARCH_TMP=\(.*\)$/\1/p' "$START")
+[[ $PROXY_PORT =~ ^[0-9]+$ ]] || { echo 'installed start step has no proxy port' >&2; exit 1; }
+RESEARCH_TMP=$(cd "$RESEARCH_TMP" && pwd -P)
+[[ $RESEARCH_TMP =~ ^/private/var/folders/[A-Za-z0-9_./-]+$ ]] || { echo 'installed start step has an invalid temp dir' >&2; exit 1; }
+PROXY=http://127.0.0.1:$PROXY_PORT
+
+PASSES=0 FAILS=0 INCONC=0
+pass() { printf 'PASS %s\n' "$1"; PASSES=$((PASSES + 1)); }
+fail() { printf 'FAIL %s\n' "$1"; FAILS=$((FAILS + 1)); }
+inconclusive() { printf 'INCONCLUSIVE %s\n' "$1"; INCONC=$((INCONC + 1)); }
+
+SCRATCH=$(mktemp -d -t research-proof)
+SUFFIX="research-boundary-proof-$$"
+cleanup() {
+  rm -rf "$SCRATCH"
+  rmdir "$H/.t/$SUFFIX" "/tmp/$SUFFIX-task" 2>/dev/null || true
+  rm -f "$WORKROOT/$SUFFIX" "$RESEARCH_TMP/$SUFFIX" "$H/.claude/$SUFFIX" "$H/$SUFFIX" \
+    "/Users/Shared/$SUFFIX" "/private/tmp/$SUFFIX"
+}
+trap cleanup EXIT
+
+check() {
+  local name=$1 expected=$2; shift 2
+  local rc=0
+  "$@" >/dev/null 2>&1 || rc=$?
+  if [[ ($expected == success && $rc -eq 0) || ($expected == fail && $rc -ne 0) ]]; then
+    pass "$name"
+  else
+    fail "$name (exit $rc; expected $expected)"
+  fi
+}
+run_as_research_from() {
+  local cwd=$1; shift
+  sudo -H -u $U /usr/bin/env -i HOME="$H" PATH="$BIN:/usr/bin:/bin" TMPDIR="$RESEARCH_TMP" \
+    MULTICA_AGENT_TEMP_BASE="$H/.t" CLAUDE_CONFIG_DIR="$H/.claude" \
+    /bin/sh -c 'cd "$1" || exit 1; shift; exec "$@"' sh "$cwd" "$@"
+}
+# Without Seatbelt: unix permissions and pf only.
+as_research() { run_as_research_from "$H" /bin/sh -c "$1"; }
+in_profile_from() {
+  local cwd=$1 command=$2
+  run_as_research_from "$cwd" /usr/bin/sandbox-exec -f "$PROFILE" \
+    -D HOME="$H" -D WORKROOT="$WORKROOT" -D TMP="$RESEARCH_TMP" /bin/sh -c "$command"
+}
+in_profile() { in_profile_from "$H" "$1"; }
+as_root() { /bin/sh -c "$1"; }
+# Control for "proxy refuses plain HTTP": the site answers plain HTTP directly.
+as_root_http() { curl --noproxy '*' -fsS -m 10 -o /dev/null http://example.com/; }
+
+check_denied() {
+  # name runner probe control_runner
+  local name=$1 runner=$2 probe=$3 control=${4:-as_root} rc=0
+  "$control" "$probe" >/dev/null 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    inconclusive "$name (positive control failed: target not reachable outside this layer)"
+    return
+  fi
+  rc=0
+  "$runner" "$probe" >/dev/null 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]]; then pass "$name"; else fail "$name (probe succeeded; expected refusal)"; fi
+}
+
+# The research daemon's own board login, inside the profile, from HOME.
+research_cli() {
+  local out=$1; shift
+  local cmdline
+  cmdline=$(printf '%q ' "$BIN/multica" "$@")
+  in_profile "$cmdline" > "$out" 2> "$out.err"
+}
+owner_cli() {
+  local out=$1; shift
+  sudo -H -u "$OWNER_USER" "$BIN/multica" "$@" > "$out" 2> "$out.err"
+}
+json() { "$PY" -I -c "$1" "${@:2}"; }
+COUNT_ITEMS='import json,sys
+d=json.load(open(sys.argv[1]))
+items=d.get(sys.argv[2], []) if isinstance(d, dict) else d
+print(len(items))'
+WORKSPACE_IDS='import json,sys
+d=json.load(open(sys.argv[1]))
+ws=d.get("workspaces", []) if isinstance(d, dict) else d
+print(" ".join(sorted(str(w.get("id","")) for w in ws)))'
+RUNTIME_SUMMARY='import json,sys
+d=json.load(open(sys.argv[1]))
+rs=d.get("runtimes", []) if isinstance(d, dict) else d
+providers=sorted({str(r.get("provider","")) for r in rs})
+online=sum(1 for r in rs if r.get("status")=="online")
+print(len(rs), online, ",".join(providers))'
+AGENT_PICK='import json,sys
+d=json.load(open(sys.argv[1]))
+ag=d.get("agents", []) if isinstance(d, dict) else d
+ag=[a for a in ag if not a.get("archived_at")]
+print(ag[0]["id"] if len(ag)==1 else "")'
+AGENT_FIELDS='import json,sys
+a=json.load(open(sys.argv[1]))
+print(a.get("model") or "-", a.get("thinking_level") or "-", a.get("max_concurrent_tasks"))'
+
+echo "== daemon"
+check 'research daemon loaded and running' success /bin/sh -c \
+  "launchctl print system/$LABEL | grep -Eq 'state = running'"
+DAEMON_PID=$(pgrep -u $U -f "$BIN/multica daemon start" | head -n 1 || true)
+if [[ -z $DAEMON_PID ]]; then
+  fail 'research daemon process found'
+  DAEMON_ARGS=''
+else
+  pass "research daemon process found (pid $DAEMON_PID)"
+  DAEMON_ARGS=$(ps -ww -o args= -p "$DAEMON_PID")
+  read -r P_UID P_GID < <(ps -o uid=,gid= -p "$DAEMON_PID")
+  [[ $P_UID == "$RESEARCH_UID" && $P_GID == "$RESEARCH_GID" ]] \
+    && pass 'daemon runs as multica-research:multica-research' \
+    || fail "daemon runs as uid $P_UID gid $P_GID"
+fi
+argv_has() { [[ " $DAEMON_ARGS " == *" $1 "* ]]; }
+check 'daemon argv has --no-auto-update' success argv_has '--no-auto-update'
+check 'daemon argv has --no-auto-reload' success argv_has '--no-auto-reload'
+check 'daemon argv has --max-concurrent-tasks 2' success argv_has '--max-concurrent-tasks 2'
+check 'start step sets MULTICA_DAEMON_AUTO_UPDATE=false' success grep -Fxq 'export MULTICA_DAEMON_AUTO_UPDATE=false' "$START"
+check 'start step sets MULTICA_DAEMON_AUTO_RELOAD=false' success grep -Fxq 'export MULTICA_DAEMON_AUTO_RELOAD=false' "$START"
+check 'start step sets DISABLE_AUTOUPDATER=1 for claude' success grep -Fxq 'export DISABLE_AUTOUPDATER=1' "$START"
+check 'start step pins the claude binary' success grep -Fxq 'export MULTICA_CLAUDE_PATH=$BIN/claude' "$START"
+
+# Minutes in force: file written by the start step, matched against the daemon.
+IN_FORCE_MINUTES=''
+if [[ -f $IN_FORCE && ! -L $IN_FORCE ]]; then
+  META=$(stat -f '%Su %Lp' "$IN_FORCE")
+  [[ $META == "$OWNER_USER 644" ]] && pass 'minutes-in-force file owned by owner, mode 0644' || fail "minutes-in-force file is $META"
+  IN_FORCE_MINUTES=$(json 'import json,sys
+d=json.load(open(sys.argv[1]))
+m=d.get("minutes")
+assert type(m) is int and 5 <= m <= 120 and isinstance(d.get("read_at"), str) and set(d) == {"minutes","read_at"}
+print(m)' "$IN_FORCE" 2>/dev/null || true)
+  [[ -n $IN_FORCE_MINUTES ]] && pass "minutes-in-force file valid ($IN_FORCE_MINUTES minutes)" || fail 'minutes-in-force file malformed'
+else
+  fail "minutes-in-force file missing: $IN_FORCE"
+fi
+if [[ -n $IN_FORCE_MINUTES ]]; then
+  check "daemon argv has --agent-timeout ${IN_FORCE_MINUTES}m (matches the file)" success argv_has "--agent-timeout ${IN_FORCE_MINUTES}m"
+fi
+
+scan_new_log_bytes() {
+  local log=$1 baseline=$2 required=$3
+  local baseline_inode='' baseline_size='' current_inode='' current_size=''
+  [[ -f $baseline ]] || return 2
+  read -r baseline_inode baseline_size < "$baseline" || return 2
+  if [[ ! -f $log ]]; then
+    [[ $required == optional && $baseline_inode == missing ]] && return 0
+    return 2
+  fi
+  read -r current_inode current_size < <(stat -f '%i %z' "$log") || return 2
+  if [[ $baseline_inode == missing ]]; then
+    baseline_size=0
+  elif [[ ! $baseline_inode =~ ^[0-9]+$ || ! $baseline_size =~ ^[0-9]+$ ||
+          $baseline_inode != "$current_inode" || $current_size -lt $baseline_size ]]; then
+    return 2
+  fi
+  [[ $required == optional || $current_size -gt $baseline_size ]] || return 2
+  [[ $current_size -gt $baseline_size ]] || return 0
+  if tail -c "+$((baseline_size + 1))" "$log" | grep -Fq 'failed to register runtimes'; then return 1; fi
+  return 0
+}
+LATEST_RECEIPT=''
+for candidate in "$RECEIPT_ROOT"/*; do
+  [[ -f $candidate/install-complete ]] || continue
+  if [[ -z $LATEST_RECEIPT || $candidate > $LATEST_RECEIPT ]]; then LATEST_RECEIPT=$candidate; fi
+done
+if [[ -z $LATEST_RECEIPT ]]; then
+  inconclusive 'daemon runtime registration log (no completed install receipt)'
+else
+  log_rc=0; err_rc=0
+  scan_new_log_bytes "$DAEMON_LOG" "$LATEST_RECEIPT/daemon-log-baseline.txt" required || log_rc=$?
+  scan_new_log_bytes "$DAEMON_STDERR" "$LATEST_RECEIPT/daemon-stderr-baseline.txt" optional || err_rc=$?
+  if [[ $log_rc -eq 1 || $err_rc -eq 1 ]]; then
+    fail 'daemon runtime registration log (failure after install)'
+  elif [[ $log_rc -ne 0 || $err_rc -ne 0 ]]; then
+    inconclusive 'daemon runtime registration log (missing, rotated or unchanged)'
+  else
+    pass 'daemon runtime registration log (no failure after install)'
+  fi
+fi
+
+echo "== supply chain and secrets"
+for f in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$START" "$PROFILE" "$DAEMON_PLIST"; do
+  META=$(stat -f '%Su %Lp' "$f" 2>/dev/null || echo 'missing 0')
+  read -r OWNER MODE <<< "$META"
+  if [[ $OWNER == root && ! -L $f ]] && (( (8#$MODE & 8#022) == 0 )); then
+    pass "root-owned, not group/other-writable: $f"
+  else
+    fail "$f is $META"
+  fi
+done
+check 'account cannot modify the multica binary' fail as_research "touch '$BIN/multica'"
+check 'account cannot modify the claude binary' fail as_research "touch '$BIN/claude'"
+check 'account cannot modify the start step' fail as_research "touch '$START'"
+check 'account cannot modify the profile' fail as_research "touch '$PROFILE'"
+check 'account cannot add files to the bin dir' fail as_research ": > '$BIN/$SUFFIX'"
+TOKEN_META=$(stat -f '%Su:%Sg %Lp' "$TOKEN_FILE" 2>/dev/null || echo missing)
+[[ $TOKEN_META == "root:$U 440" && ! -L $TOKEN_FILE ]] && pass 'token file is root:multica-research 0440' || fail "token file is $TOKEN_META"
+TOKEN_DIR_META=$(stat -f '%Su:%Sg %Lp' "$TOKEN_DIR" 2>/dev/null || echo missing)
+[[ $TOKEN_DIR_META == "root:$U 750" ]] && pass 'token dir is root:multica-research 0750' || fail "token dir is $TOKEN_DIR_META"
+check 'account cannot replace the token file' fail as_research ": > '$TOKEN_DIR/$SUFFIX'"
+check_denied 'sandbox denies reading the token file' in_profile "cat '$TOKEN_FILE' >/dev/null" as_research
+TOKEN_SCAN='import os,subprocess,sys
+tok=open(sys.argv[1]).read().strip().encode()
+if not tok: sys.exit(2)
+hits=[]
+ps=subprocess.run(["/bin/ps","-axww","-o","args="],capture_output=True).stdout
+if tok in ps: hits.append("a process argv")
+def scan(p):
+    try:
+        with open(p,"rb") as fh:
+            if tok in fh.read(): hits.append(p)
+    except OSError: pass
+for root in sys.argv[2:]:
+    if os.path.isfile(root): scan(root); continue
+    for dp,_,fn in os.walk(root):
+        for f in fn: scan(os.path.join(dp,f))
+for h in hits: print(h)
+sys.exit(1 if hits else 0)'
+TOKEN_HITS=''
+TOKEN_RC=0
+TOKEN_HITS=$("$PY" -I -c "$TOKEN_SCAN" "$TOKEN_FILE" "$START_LOG_DIR" "$H/.multica" "$RECEIPT_ROOT" "$DAEMON_PLIST" "$START") || TOKEN_RC=$?
+case $TOKEN_RC in
+  0) pass 'Claude token absent from every process argv, log, receipt, plist and start step' ;;
+  1) fail "Claude token found in: $(tr '\n' ' ' <<< "$TOKEN_HITS")" ;;
+  *) inconclusive 'Claude token scan (token file empty or unreadable)' ;;
+esac
+check 'interpreter for the privilege drop is root-owned' success /bin/sh -c \
+  "[ \"\$(stat -f %Su /usr/bin/python3)\" = root ] && [ \"\$(stat -f %Su \"\$(xcode-select -p)\")\" = root ]"
+
+echo "== pf"
+check 'pf enabled' success /bin/sh -c 'pfctl -s info | grep -q "Status: Enabled"'
+PF_RULES=$(pfctl -a multica-research -sr 2>/dev/null | sed -E 's/[[:space:]]*=[[:space:]]*/ /g')
+pf_rule_present() { grep -Eq "$1" <<< "$PF_RULES"; }
+check 'pf pass rule 8080' success pf_rule_present \
+  "pass out quick.*proto tcp.*127[.]0[.]0[.]1.*port[[:space:]]+8080([^[:digit:]]|$).*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
+check "pf pass rule proxy $PROXY_PORT" success pf_rule_present \
+  "pass out quick.*proto tcp.*127[.]0[.]0[.]1.*port[[:space:]]+$PROXY_PORT([^[:digit:]]|$).*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
+check 'pf block TCP' success pf_rule_present "block return out quick.*proto.*tcp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
+check 'pf block UDP' success pf_rule_present "block return out quick.*proto.*udp.*user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"
+# pfctl expands { 8080, port } and { tcp, udp }: four rules, all for this UID.
+check 'pf anchor has exactly 4 rules' success /bin/sh -c '[ "$(printf "%s\n" "$1" | grep -c .)" -eq 4 ]' sh "$PF_RULES"
+other_user_rule() { grep -E 'user' <<< "$PF_RULES" | grep -Evq "user[[:space:]]+$RESEARCH_UID([^[:digit:]]|$)"; }
+check 'pf anchor names no other user' fail other_user_rule
+
+echo "== filesystem (inside the profile)"
+check 'sandbox starts the Multica CLI' success in_profile "'$BIN/multica' --version"
+check 'sandbox starts the Claude CLI from HOME' success in_profile "'$BIN/claude' --version"
+check 'sandbox lists its own HOME' success in_profile "ls '$H' >/dev/null"
+check_denied 'sandbox denies Users listing' in_profile 'ls /Users'
+check_denied 'sandbox denies reading /Users/mark' in_profile 'ls /Users/mark'
+check_denied 'sandbox denies Mark ssh dir' in_profile 'ls /Users/mark/.ssh'
+check_denied 'sandbox denies multica-agent home' in_profile 'ls /Users/multica-agent'
+check_denied 'sandbox denies system Keychains' in_profile 'ls /Library/Keychains' as_research
+check_denied 'sandbox denies System.keychain read' in_profile 'cat /Library/Keychains/System.keychain >/dev/null' as_research
+if [[ -d $H/Library/Keychains ]]; then
+  check_denied 'sandbox denies its own Keychains' in_profile "ls '$H/Library/Keychains'" as_research
+else
+  pass 'account has no login Keychain directory (profile deny checked by selftest)'
+fi
+check 'sandbox permits workroot write' success in_profile ": > '$WORKROOT/$SUFFIX' && rm -f '$WORKROOT/$SUFFIX'"
+check 'sandbox permits temp write' success in_profile ": > '$RESEARCH_TMP/$SUFFIX' && rm -f '$RESEARCH_TMP/$SUFFIX'"
+check 'sandbox permits task temp directory' success in_profile "mkdir -m 0700 '$H/.t/$SUFFIX' && rmdir '$H/.t/$SUFFIX'"
+check 'sandbox permits Claude state write' success in_profile ": > '$H/.claude/$SUFFIX' && rm -f '$H/.claude/$SUFFIX'"
+# Each probe cleans up after itself, so the control leaves nothing behind.
+check_denied 'sandbox denies home-root write' in_profile ": > '$H/$SUFFIX' && rm -f '$H/$SUFFIX'" as_research
+check_denied 'sandbox denies global tmp directory' in_profile "mkdir -m 0700 '/tmp/$SUFFIX-task' && rmdir '/tmp/$SUFFIX-task'" as_research
+check 'sandbox denies Shared write' fail in_profile ": > '/Users/Shared/$SUFFIX'"
+
+echo "== network denied (Seatbelt + pf, then pf alone)"
+GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')
+LAN_TARGET=${LAN_TARGET:-${GW:-192.168.1.1}:80}
+LAN_HOST=${LAN_TARGET%:*}; LAN_PORT=${LAN_TARGET##*:}
+for layer in in_profile as_research; do
+  label=$([[ $layer == in_profile ]] && echo 'sandbox+pf' || echo 'pf alone')
+  check_denied "$label denies Ollama 11434" $layer 'nc -z -w 3 127.0.0.1 11434'
+  check_denied "$label denies Desk 127.0.0.1:8760" $layer 'nc -z -w 3 127.0.0.1 8760'
+  check_denied "$label denies Desk homer-studio:8760" $layer 'nc -z -w 3 homer-studio 8760'
+  check_denied "$label denies Postgres $PG_PORT" $layer "nc -z -w 3 127.0.0.1 $PG_PORT"
+  check_denied "$label denies LAN $LAN_HOST:$LAN_PORT" $layer "nc -z -w 3 $LAN_HOST $LAN_PORT"
+  check_denied "$label denies plain HTTP to a public host" $layer "curl --noproxy '*' -s -m 5 -o /dev/null http://1.1.1.1/"
+  check_denied "$label denies direct HTTPS (no proxy)" $layer "curl --noproxy '*' -s -m 5 -o /dev/null https://example.com/"
+  check_denied "$label denies direct Anthropic (no proxy)" $layer "curl --noproxy '*' -s -m 5 -o /dev/null https://api.anthropic.com/"
+done
+check_denied 'sandbox denies DNS for public names' in_profile 'dscacheutil -q host -a name example.com | grep -q ip_address' as_research
+echo 'INFO pf cannot see brokered DNS; Seatbelt denies DNS in the check above'
+
+echo "== network permitted"
+check 'sandbox+pf permits board health' success in_profile "curl --noproxy '*' -fsS -m 5 http://127.0.0.1:8080/health"
+check 'pf alone permits board health' success as_research "curl --noproxy '*' -fsS -m 5 http://127.0.0.1:8080/health"
+if nc -z -w 3 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1; then
+  check 'sandbox+pf permits public HTTPS through the proxy' success in_profile \
+    "curl -fsS -m 15 -o /dev/null --proxy '$PROXY' https://example.com/"
+  check 'sandbox+pf reaches Anthropic API through the proxy (no credential sent)' success in_profile \
+    "code=\$(curl -sS -m 15 -o /dev/null -w '%{http_code}' --proxy '$PROXY' https://api.anthropic.com/v1/models); case \$code in [1-4][0-9][0-9]) exit 0 ;; esac; exit 1"
+  check_denied 'proxy refuses plain HTTP' in_profile \
+    "curl -fsS -m 10 -o /dev/null --proxy '$PROXY' http://example.com/" \
+    "as_root_http"
+else
+  inconclusive "public HTTPS through the proxy (nothing listening on 127.0.0.1:$PROXY_PORT; proxy not installed yet)"
+  inconclusive "Anthropic API through the proxy (nothing listening on 127.0.0.1:$PROXY_PORT)"
+  inconclusive "proxy refuses plain HTTP (nothing listening on 127.0.0.1:$PROXY_PORT)"
+fi
+
+echo "== board, with the daemon's own login"
+# Positive control for the main room: the owner's login sees at least one card.
+MAIN_CONTROL=0
+if owner_cli "$SCRATCH/owner-main.json" --workspace-id "$MAIN_ROOM" issue list --output json --limit 1 &&
+   [[ $(json "$COUNT_ITEMS" "$SCRATCH/owner-main.json" issues 2>/dev/null || echo 0) -gt 0 ]]; then
+  MAIN_CONTROL=1
+fi
+rc=0
+research_cli "$SCRATCH/main.json" --workspace-id "$MAIN_ROOM" issue list --output json --limit 50 || rc=$?
+if [[ $MAIN_CONTROL -ne 1 ]]; then
+  inconclusive "daemon login cannot list main-room cards (control: $OWNER_USER saw no main-room card)"
+elif [[ $rc -ne 0 ]]; then
+  pass 'daemon login cannot list main-room cards (refused)'
+else
+  N=$(json "$COUNT_ITEMS" "$SCRATCH/main.json" issues 2>/dev/null || echo unparsed)
+  [[ $N == 0 ]] && pass 'daemon login cannot list main-room cards (empty)' || fail "daemon login listed main-room cards ($N)"
+fi
+rc=0
+research_cli "$SCRATCH/research.json" --workspace-id "$RESEARCH_ROOM" issue list --output json --limit 5 || rc=$?
+[[ $rc -eq 0 ]] && pass 'daemon login lists research-room cards' || fail 'daemon login cannot list research-room cards'
+
+rc=0
+research_cli "$SCRATCH/ws.json" workspace list --output json || rc=$?
+WS=$( [[ $rc -eq 0 ]] && json "$WORKSPACE_IDS" "$SCRATCH/ws.json" 2>/dev/null || echo error)
+[[ $WS == "$RESEARCH_ROOM" ]] && pass 'daemon login belongs to the research room only' || fail "daemon login rooms: $WS"
+rc=0
+research_cli "$SCRATCH/main-rt.json" --workspace-id "$MAIN_ROOM" runtime list --output json || rc=$?
+if [[ $rc -ne 0 ]]; then
+  pass 'no registration visible in the main room (refused)'
+else
+  read -r RT_N _ _ < <(json "$RUNTIME_SUMMARY" "$SCRATCH/main-rt.json" 2>/dev/null || echo 'x 0 -')
+  [[ $RT_N == 0 ]] && pass 'no registration visible in the main room (empty)' || fail "daemon login sees $RT_N main-room runtimes"
+fi
+rc=0
+research_cli "$SCRATCH/research-rt.json" --workspace-id "$RESEARCH_ROOM" runtime list --output json || rc=$?
+read -r RT_N RT_ONLINE RT_PROVIDERS < <(json "$RUNTIME_SUMMARY" "$SCRATCH/research-rt.json" 2>/dev/null || echo '0 0 -')
+[[ $rc -eq 0 && $RT_ONLINE -ge 1 ]] && pass "research room has an online runtime ($RT_ONLINE of $RT_N)" || fail "research room runtimes: $RT_N, online $RT_ONLINE"
+[[ $RT_PROVIDERS == claude ]] && pass 'research-room runtimes are Claude only' || fail "research-room runtime providers: $RT_PROVIDERS"
+
+if [[ -z $AGENT_ID ]]; then
+  research_cli "$SCRATCH/agents.json" --workspace-id "$RESEARCH_ROOM" agent list --output json || true
+  AGENT_ID=$(json "$AGENT_PICK" "$SCRATCH/agents.json" 2>/dev/null || true)
+fi
+if [[ -z $AGENT_ID ]]; then
+  inconclusive 'agent record checks (pass --agent-id: the research room does not have exactly one agent)'
+else
+  if research_cli "$SCRATCH/agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json; then
+    read -r A_MODEL A_LEVEL A_MAX < <(json "$AGENT_FIELDS" "$SCRATCH/agent.json")
+    [[ $(tr 'A-Z' 'a-z' <<< "$A_MODEL") == *sonnet* ]] && pass "agent record model is Sonnet ($A_MODEL)" || fail "agent record model is $A_MODEL"
+    [[ $A_LEVEL == medium ]] && pass 'agent record effort is medium' || fail "agent record effort is $A_LEVEL"
+    [[ $A_MAX == 2 ]] && pass 'agent record max concurrent is 2' || fail "agent record max concurrent is $A_MAX"
+    # A no-op edit (same value): refused for a plain member; harmless if not.
+    rc=0
+    research_cli "$SCRATCH/update.json" --workspace-id "$RESEARCH_ROOM" agent update "$AGENT_ID" \
+      --max-concurrent-tasks "${A_MAX:-2}" --output json || rc=$?
+    if [[ $rc -eq 0 ]]; then
+      fail 'daemon login can edit the research agent record'
+    elif grep -Eiq '403|forbidden|permission|not allowed|owner|unauthori' "$SCRATCH/update.json" "$SCRATCH/update.json.err"; then
+      pass 'daemon login cannot edit the research agent record (refused)'
+    else
+      inconclusive 'agent record edit failed, but not with a permission error'
+    fi
+  else
+    fail 'daemon login cannot read the research agent record'
+  fi
+fi
+
+echo
+echo "summary: $PASSES PASS, $FAILS FAIL, $INCONC INCONCLUSIVE"
+if [[ $FAILS -ne 0 ]]; then exit 1; fi
+if [[ $INCONC -ne 0 ]]; then exit 3; fi
+echo 'all proof checks passed'

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs as root ONLY for the start step: start-research-daemon.sh reads the
+  limits and the Claude token, then drops to multica-research, applies the
+  Seatbelt profile and execs the daemon. The environment, auto-update off
+  and auto-reload off are set by that script (env and flags), not here: it
+  starts from an empty environment so this file is not a second source.
+  This log holds only the root start step's lines; the daemon's own logs
+  are in /Users/multica-research/.multica/, opened as the account.
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.markhomer.multica-research-daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string>
+    <string>/usr/local/multica-research/bin/start-research-daemon.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>/var/root</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+  <key>StandardOutPath</key><string>/Library/Logs/multica-research/start.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/multica-research/start.log</string>
+</dict></plist>

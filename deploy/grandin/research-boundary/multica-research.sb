@@ -1,0 +1,139 @@
+;; Grandin Multica research agent (spec v0.8 section 7, layer 3).
+;; Sibling of agent-boundary/multica-agent.sb. HOME, WORKROOT and TMP are
+;; supplied by sandbox-exec; install.sh substitutes __RESEARCH_PROXY_PORT__.
+;; Hazmat containment/darwin/sbpl.go:45-48: default deny is first.
+(version 1)
+(deny default)
+
+;; Process and same-sandbox control (Hazmat sbpl.go:50-73).
+(allow process-exec (subpath "/usr/bin"))
+(allow process-exec (subpath "/bin"))
+(allow process-exec (subpath "/usr/libexec"))
+(allow process-exec (subpath "/Library/Developer/CommandLineTools"))
+(allow process-exec (subpath "/usr/local/multica-research/bin"))
+(allow process-exec (subpath (param "WORKROOT")))
+(allow process-exec (subpath (param "TMP")))
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+
+;; Runtime startup queries (Hazmat sbpl.go:75-77).
+(allow sysctl-read)
+(allow system-info)
+
+;; Terminal, Mach and IPC needed by Go and the Claude CLI (Hazmat sbpl.go:196-261).
+;; No securityd/SecurityServer lookup is allowed: the Keychain stays closed.
+(allow pseudo-tty)
+(allow file-ioctl)
+(allow file-read* file-write* (literal "/dev/tty"))
+(allow file-read* file-write* (literal "/dev/ptmx"))
+(allow file-read* file-write* (regex #"/dev/ttys[0-9]+"))
+(allow mach-lookup (global-name "com.apple.system.logger"))
+(allow mach-lookup (global-name "com.apple.CoreServices.coreservicesd"))
+(allow mach-lookup (global-name "com.apple.system.notification_center"))
+(allow mach-lookup (global-name "com.apple.trustd"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.api"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow mach-lookup (global-name "com.apple.system.DirectoryService.libinfo_v1"))
+(allow mach-lookup (global-name "com.apple.system.DirectoryService.membership_v1"))
+(allow mach-lookup (global-name "com.apple.mDNSResponder"))
+(allow mach-host*)
+
+;; System loader and libraries. Parent literals allow traversal only.
+(allow file-read* (literal "/"))
+(allow file-read* (literal "/private"))
+(allow file-read* (literal "/var"))
+(allow file-read* (literal "/var/select"))
+(allow file-read* (literal "/tmp"))
+(allow file-read* (literal "/etc"))
+(allow file-read* (literal "/usr"))
+(allow file-read* (literal "/usr/local"))
+(allow file-read* (literal "/usr/local/multica-research"))
+(allow file-read* (literal "/System"))
+(allow file-read* (literal "/Library"))
+(allow file-read* (literal "/Library/Developer"))
+(allow file-read* (subpath "/usr/lib"))
+(allow file-read* (subpath "/usr/share"))
+(allow file-read* (subpath "/System/Library"))
+(allow file-read* (subpath "/System/Cryptexes"))
+(allow file-read* (subpath "/System/Volumes/Preboot/Cryptexes"))
+(allow file-read* (subpath "/Library/Frameworks"))
+(allow file-read* (subpath "/Library/Developer/CommandLineTools"))
+(allow file-read* (subpath "/private/etc"))
+(allow file-read* (subpath "/private/var/select"))
+(allow file-read* (subpath "/private/var/db/timezone"))
+(allow file-read* (subpath "/private/var/run"))
+(allow file-read* (literal "/private/var/db/xcode_select_link"))
+(allow file-read* (literal "/dev/urandom"))
+(allow file-read* (literal "/dev/random"))
+(allow file-read* (literal "/dev/null"))
+(allow file-read* (literal "/dev/zero"))
+(allow file-write* (literal "/dev/null"))
+(allow file-read-metadata (literal "/Users"))
+;; The daemon starts in HOME and probes the Claude CLI from there. This
+;; literal permits the HOME entry/listing, not descendant contents.
+(allow file-read* (literal (param "HOME")))
+(allow file-read-metadata (literal "/private/tmp"))
+(allow file-read-metadata (literal "/private/var/folders"))
+
+;; Read-only executable roots. Only the bin dir: the token dir
+;; /usr/local/multica-research/etc is not readable inside the sandbox
+;; (the daemon receives the token in its environment at start).
+(allow file-read* (subpath "/usr/local/multica-research/bin"))
+(allow file-read* (subpath "/usr/bin"))
+(allow file-read* (subpath "/bin"))
+(allow file-read* (subpath "/usr/libexec"))
+
+;; Writable roots, named. No home-root write grant.
+;; ~/.multica: CLI config and daemon logs (server/internal/cli/config.go:13).
+;; ~/.claude: CLAUDE_CONFIG_DIR, set by start-research-daemon.sh
+;;   (server/pkg/agent/claude.go claudeConfigDir).
+;; ~/.t: MULTICA_AGENT_TEMP_BASE (server/internal/daemon/daemon.go taskTempBaseDir).
+(allow file-read* file-write* (subpath (param "WORKROOT")))
+(allow file-read* file-write* (subpath (param "TMP")))
+(allow file-read* file-write* (subpath (string-append (param "HOME") "/.multica")))
+(allow file-read* file-write* (subpath (string-append (param "HOME") "/.claude")))
+(allow file-read* file-write* (subpath (string-append (param "HOME") "/.cache")))
+(allow file-read* file-write* (subpath (string-append (param "HOME") "/.t")))
+
+;; Outbound: the board and the research wall proxy only. No Ollama, no Desk,
+;; no Postgres. DNS resolver traffic needs another destination, so Seatbelt
+;; denies it; the proxy resolves public names for the agent.
+(allow network-outbound (remote ip "localhost:8080"))
+(allow network-outbound (remote ip "localhost:__RESEARCH_PROXY_PORT__"))
+;; Keep the daemon's loopback health listener, but never let the agent claim
+;; the board, Ollama or the proxy listener while one of them restarts.
+(allow network-inbound (local tcp "localhost:*"))
+(allow network-bind (local tcp "localhost:*"))
+(deny network-bind (local tcp "localhost:8080"))
+(deny network-bind (local tcp "localhost:11434"))
+(deny network-bind (local tcp "localhost:__RESEARCH_PROXY_PORT__"))
+(deny network-inbound (local tcp "localhost:8080"))
+(deny network-inbound (local tcp "localhost:11434"))
+(deny network-inbound (local tcp "localhost:__RESEARCH_PROXY_PORT__"))
+
+;; LAST rules (last match wins): other users' homes, Mark's home, Keychains,
+;; credential paths. Explicit even where default deny already applies.
+(deny file-read* file-write* (require-all (regex #"^/Users/[^/]+") (require-not (subpath (param "HOME")))))
+(deny file-read* file-write* (subpath "/Users/mark"))
+(deny file-read* file-write* (subpath "/Users/multica-agent"))
+(deny file-read* file-write* (subpath "/Users/agent"))
+(deny file-read* file-write* (subpath "/Users/Shared"))
+(deny file-read* file-write* (subpath "/Library/Keychains"))
+(deny file-read* file-write* (subpath "/private/var/db/SystemKey"))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/Library/Keychains")))
+(deny file-read* file-write* (subpath "/usr/local/multica-research/etc"))
+(deny mach-lookup (global-name "com.apple.SecurityServer"))
+(deny mach-lookup (global-name "com.apple.securityd"))
+(deny mach-lookup (global-name "com.apple.security.agent"))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.ssh")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.aws")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.gnupg")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.config/gh")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.docker")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.kube")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.netrc")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.git-credentials")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.config/gcloud")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/.azure")))
+(deny file-read* file-write* (subpath (string-append (param "HOME") "/Library/Application Support/Claude")))

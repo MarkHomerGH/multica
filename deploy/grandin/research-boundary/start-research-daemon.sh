@@ -1,0 +1,219 @@
+#!/bin/bash
+# Grandin research daemon start step. Installed root:wheel 0755 at
+# /usr/local/multica-research/bin/start-research-daemon.sh by install.sh,
+# which substitutes __RESEARCH_PROXY_PORT__ and __RESEARCH_TMP__.
+# launchd runs it as root (com.markhomer.multica-research-daemon). It:
+#   1. reads minutes per job from the GH OS settings file (spec v0.8
+#      interface 6/6a: no symlink follow, version 1, integers, 5..120, else 40)
+#      and records the value in force for the homer-workspace report;
+#   2. reads the Claude token from the root-owned token file into the
+#      environment (never argv, never logged);
+#   3. drops to multica-research (setgroups, setgid, setuid; verified
+#      irreversible) and execs sandbox-exec with the research profile, which
+#      execs the daemon.
+# Everything this step reads or runs is root-owned and outside the account's
+# reach, so the agent cannot change its own limits, token or profile.
+set -euo pipefail
+set +x
+umask 077
+
+U=multica-research
+H=/Users/$U
+ROOT=/usr/local/multica-research
+BIN=$ROOT/bin
+PROFILE=$ROOT/multica-research.sb
+TOKEN_FILE=$ROOT/etc/claude-token
+LIMITS_FILE=/Users/mark/production/homer-agents/workspace/tasks/board-research-limits.json
+IN_FORCE_OWNER=mark
+IN_FORCE_BASE=/Users/mark
+IN_FORCE_REL=.local/state/multica-ops/research-minutes-in-force.json
+PY=/usr/bin/python3
+MAX_CONCURRENT=2
+PROXY_PORT=__RESEARCH_PROXY_PORT__
+RESEARCH_TMP=__RESEARCH_TMP__
+
+log() { printf '%s start-research-daemon: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+die() { log "refusing to start: $*"; exit 1; }
+
+[[ $EUID -eq 0 ]] || die 'must be started as root by launchd'
+[[ $PROXY_PORT =~ ^[0-9]+$ ]] || die 'proxy port placeholder was not substituted'
+[[ $RESEARCH_TMP =~ ^/private/var/folders/[A-Za-z0-9_./-]+$ ]] || die 'temp dir placeholder was not substituted'
+
+# Start from an empty environment: nothing launchd or an operator exported
+# reaches the daemon unless it is set below. The root phase keeps root's own
+# HOME and no TMPDIR, so no root process writes into the account's dirs.
+while IFS= read -r name; do unset "$name" 2>/dev/null || true; done < <(compgen -e)
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export HOME=/var/root
+
+# Fail closed if anything the root phase trusts is writable by someone else.
+root_only() {
+  local path=$1 owner mode
+  [[ -e $path && ! -L $path ]] || die "$path missing or a symlink"
+  read -r owner mode < <(/usr/bin/stat -f '%Su %Lp' "$path")
+  [[ $owner == root ]] || die "$path not owned by root"
+  (( (8#$mode & 8#022) == 0 )) || die "$path writable by group or others"
+}
+for p in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$BIN/start-research-daemon.sh" "$PROFILE" "$PY" /usr/bin/sandbox-exec; do
+  root_only "$p"
+done
+
+# --- 1. Minutes per job (interface 6 / 6a) -------------------------------
+read -r -d '' MINUTES_PY <<'MINUTES_PY' || true
+import json, os, stat, sys
+DEFAULT = 40
+def out(n, why):
+    print(n)
+    print(why, file=sys.stderr)
+    sys.exit(0)
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    out(DEFAULT, "limits file missing: default")
+except OSError as e:
+    out(DEFAULT, "limits file not opened (%s): default" % e.__class__.__name__)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        out(DEFAULT, "limits file is not a regular file: default")
+    data = os.read(fd, 65537)
+finally:
+    os.close(fd)
+if len(data) > 65536:
+    out(DEFAULT, "limits file too large: default")
+try:
+    doc = json.loads(data)
+except Exception:
+    out(DEFAULT, "limits file is not valid JSON: default")
+if not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1:
+    out(DEFAULT, "limits file version is not 1: default")
+m = doc.get("minutes_per_job")
+if type(m) is not int or not 5 <= m <= 120:
+    out(DEFAULT, "minutes_per_job missing, not an integer or outside 5..120: default")
+out(m, "limits file")
+MINUTES_PY
+
+MINUTES=$("$PY" -I -c "$MINUTES_PY" "$LIMITS_FILE") || MINUTES=40
+[[ $MINUTES =~ ^[0-9]+$ ]] && (( MINUTES >= 5 && MINUTES <= 120 )) || MINUTES=40
+log "minutes per job in force: $MINUTES"
+
+# Record the value in force for the homer-workspace report (owner mark, 0644,
+# atomic rename; no symlink followed). A failure here is logged, not fatal:
+# the report then shows a stale value, research keeps running.
+read -r -d '' IN_FORCE_PY <<'IN_FORCE_PY' || true
+import datetime, json, os, pwd, sys
+base, rel, owner, minutes = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+pw = pwd.getpwnam(owner)
+parts = rel.split("/")
+dirs, name = parts[:-1], parts[-1]
+D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+fd = os.open(base, D)
+try:
+    for part in dirs:
+        try:
+            nfd = os.open(part, D, dir_fd=fd)
+        except FileNotFoundError:
+            os.mkdir(part, 0o700, dir_fd=fd)
+            nfd = os.open(part, D, dir_fd=fd)
+            os.fchown(nfd, pw.pw_uid, pw.pw_gid)
+            os.fchmod(nfd, 0o700)
+        os.close(fd)
+        fd = nfd
+    body = json.dumps({
+        "minutes": minutes,
+        "read_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }).encode() + b"\n"
+    tmp = ".%s.%d.tmp" % (name, os.getpid())
+    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+    try:
+        os.fchown(tfd, pw.pw_uid, pw.pw_gid)
+        os.fchmod(tfd, 0o644)
+        os.write(tfd, body)
+        os.fsync(tfd)
+    finally:
+        os.close(tfd)
+    os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+finally:
+    os.close(fd)
+IN_FORCE_PY
+
+if ! "$PY" -I -c "$IN_FORCE_PY" "$IN_FORCE_BASE" "$IN_FORCE_REL" "$IN_FORCE_OWNER" "$MINUTES"; then
+  log "WARNING: could not record $IN_FORCE_BASE/$IN_FORCE_REL"
+fi
+
+# --- 2. Claude token (root-owned file, read once, environment only) --------
+root_only "$ROOT/etc"
+[[ -f $TOKEN_FILE && ! -L $TOKEN_FILE ]] || die 'Claude token file missing (run enter-claude-token.sh)'
+read -r TOKEN_META < <(/usr/bin/stat -f '%Su:%Sg %Lp' "$TOKEN_FILE")
+[[ $TOKEN_META == "root:$U 440" ]] || die 'Claude token file must be root:multica-research 0440'
+CLAUDE_CODE_OAUTH_TOKEN=''
+IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < "$TOKEN_FILE" || true
+if [[ -z $CLAUDE_CODE_OAUTH_TOKEN || $CLAUDE_CODE_OAUTH_TOKEN =~ [[:space:]] ]]; then
+  CLAUDE_CODE_OAUTH_TOKEN=''
+  die 'Claude token file is empty or malformed'
+fi
+export CLAUDE_CODE_OAUTH_TOKEN
+
+# --- 3. Daemon environment (flags below repeat the limits: flag > env > the
+# account-writable ~/.multica/config.json, server/cmd/multica/cmd_daemon.go) --
+export MULTICA_SERVER_URL=http://127.0.0.1:8080
+export MULTICA_WORKSPACES_ROOT=$H/multica_workspaces
+export MULTICA_AGENT_TEMP_BASE=$H/.t
+export MULTICA_AGENT_TIMEOUT=${MINUTES}m
+export MULTICA_DAEMON_MAX_CONCURRENT_TASKS=$MAX_CONCURRENT
+export MULTICA_DAEMON_AUTO_UPDATE=false
+export MULTICA_DAEMON_AUTO_RELOAD=false
+export MULTICA_CLAUDE_PATH=$BIN/claude
+export CLAUDE_CONFIG_DIR=$H/.claude
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export HTTPS_PROXY=http://127.0.0.1:$PROXY_PORT
+export HTTP_PROXY=http://127.0.0.1:$PROXY_PORT
+export https_proxy=$HTTPS_PROXY
+export http_proxy=$HTTP_PROXY
+export NO_PROXY=127.0.0.1,localhost
+export no_proxy=$NO_PROXY
+export PATH=$BIN:/usr/bin:/bin
+
+# --- 4. Privilege drop, then Seatbelt, then the daemon ---------------------
+# Runs as root until setuid; HOME/TMPDIR/USER/LOGNAME switch to the account
+# only after the drop. The account's stdout/stderr logs are opened as the
+# account (no root write into its home).
+read -r -d '' DROP_PY <<'DROP_PY' || true
+import grp, os, pwd, sys
+user, home, tmp, out_log, err_log = sys.argv[1:6]
+cmd = sys.argv[6:]
+pw = pwd.getpwnam(user)
+gr = grp.getgrnam(user)
+if pw.pw_uid == 0 or gr.gr_gid == 0 or pw.pw_gid != gr.gr_gid or pw.pw_dir != home:
+    sys.exit("start-research-daemon: account identity check failed")
+os.setgroups([gr.gr_gid])
+os.setgid(gr.gr_gid)
+os.setuid(pw.pw_uid)
+try:
+    os.setuid(0)
+except PermissionError:
+    pass
+else:
+    sys.exit("start-research-daemon: privilege drop failed (setuid(0) succeeded)")
+if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (pw.pw_uid, pw.pw_uid, gr.gr_gid, gr.gr_gid):
+    sys.exit("start-research-daemon: privilege drop verification failed")
+# The /usr/bin/python3 shim and CoreFoundation add these; none belong to the daemon.
+for key in ("SDKROOT", "CPATH", "LIBRARY_PATH", "MANPATH", "__CF_USER_TEXT_ENCODING", "SHLVL"):
+    os.environ.pop(key, None)
+os.environ.update(HOME=home, TMPDIR=tmp, USER=user, LOGNAME=user)
+os.chdir(home)
+os.umask(0o077)
+for target, path in ((1, out_log), (2, err_log)):
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.dup2(fd, target)
+    os.close(fd)
+os.execv(cmd[0], cmd)
+DROP_PY
+
+log "starting daemon as $U under $PROFILE (max $MAX_CONCURRENT at once, ${MINUTES}m per run, proxy port $PROXY_PORT)"
+exec "$PY" -I -c "$DROP_PY" "$U" "$H" "$RESEARCH_TMP" \
+  "$H/.multica/research-daemon.out.log" "$H/.multica/research-daemon.err.log" \
+  /usr/bin/sandbox-exec -f "$PROFILE" \
+  -D HOME="$H" -D WORKROOT="$H/multica_workspaces" -D TMP="$RESEARCH_TMP" \
+  "$BIN/multica" daemon start --foreground --no-auto-update --no-auto-reload \
+  --max-concurrent-tasks "$MAX_CONCURRENT" --agent-timeout "${MINUTES}m"
