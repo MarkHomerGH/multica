@@ -168,6 +168,11 @@ verify_pf_rules() {
     grep -Eq -- "${want[$i]}" <<< "${got[$i]}" || { echo "anchor rule $((i + 1)) is not the expected one: ${got[$i]}" >&2; return 1; }
   done
 }
+# pf_without_notices FILE: FILE minus pfctl's ALTQ notices (printed on stderr
+# once pf is enabled, so a 2>&1 capture before and after enabling differs).
+pf_without_notices() {
+  grep -Ev '^(No ALTQ support in kernel|ALTQ related functions disabled)$' "$1" || true
+}
 # verify_pf_table FILE: one table entry per line (`pfctl -t ... -T show`
 # indents them); the set must be exactly PF_PRIVATE_NETS.
 verify_pf_table() {
@@ -415,7 +420,9 @@ fi
 capture "$RECEIPT/pf-enable-token.txt" pfctl -E
 say "pfctl -a $ANCHOR -sr > $RECEIPT/multica-research-rules.txt; pfctl -a $ANCHOR -t $PF_TABLE -T show > $RECEIPT/multica-research-table.txt"
 if [[ $DRY -eq 0 ]]; then
-  pfctl -a "$ANCHOR" -sr > "$RECEIPT/multica-research-rules.txt" 2>&1
+  # stderr apart: once pf is enabled, pfctl adds "No ALTQ support in kernel" /
+  # "ALTQ related functions disabled" notices, which are not rules.
+  pfctl -a "$ANCHOR" -sr > "$RECEIPT/multica-research-rules.txt" 2> "$RECEIPT/multica-research-rules.stderr.txt"
   cat "$RECEIPT/multica-research-rules.txt"
   verify_pf_rules "$RECEIPT/multica-research-rules.txt" || fail_install 'research anchor rules do not verify'
   pfctl -a "$ANCHOR" -t "$PF_TABLE" -T show > "$RECEIPT/multica-research-table.txt" 2>/dev/null \
@@ -425,7 +432,8 @@ if [[ $DRY -eq 0 ]]; then
     || fail_install "cannot read table <$PF_SELF_TABLE> in the research anchor"
   verify_pf_self_table "$RECEIPT/multica-research-self.txt" || fail_install 'research anchor self table does not verify'
   pfctl -a multica-agent -sr > "$RECEIPT/multica-agent-rules-after.txt" 2>&1 || true
-  cmp -s "$RECEIPT/multica-agent-rules-before.txt" "$RECEIPT/multica-agent-rules-after.txt" \
+  cmp -s <(pf_without_notices "$RECEIPT/multica-agent-rules-before.txt") \
+         <(pf_without_notices "$RECEIPT/multica-agent-rules-after.txt") \
     || fail_install 'multica-agent anchor rules changed during this install'
 fi
 
@@ -542,7 +550,7 @@ say 'verify effective pf: enabled, main ruleset references the anchor, anchor ru
 if [[ $DRY -eq 0 ]]; then
   pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || fail_install 'pf is not enabled'
   pfctl -sr 2>/dev/null | grep -Fq "anchor \"$ANCHOR\"" || fail_install 'main ruleset does not reference the multica-research anchor'
-  pfctl -a "$ANCHOR" -sr > "$RECEIPT/multica-research-rules-final.txt" 2>&1 || fail_install 'cannot read the research anchor'
+  pfctl -a "$ANCHOR" -sr > "$RECEIPT/multica-research-rules-final.txt" 2> "$RECEIPT/multica-research-rules-final.stderr.txt" || fail_install 'cannot read the research anchor'
   verify_pf_rules "$RECEIPT/multica-research-rules-final.txt" || fail_install 'effective research anchor rules do not verify'
   pfctl -a "$ANCHOR" -t "$PF_TABLE" -T show > "$RECEIPT/multica-research-table-final.txt" 2>/dev/null \
     || fail_install "cannot read table <$PF_TABLE> in the research anchor"
