@@ -183,12 +183,18 @@ Homebrew's `python3.14` is installed (`/opt/homebrew/bin/python3.14`).
    then `install.sh` again. If it fails after the preflight it prints
    `undoing this attempt` and runs `rollback.sh` on that receipt itself; if
    that undo fails it prints the exact `rollback.sh --receipt` line to run.
+6a. Before the agent record can be made: the board makes a new runtime
+   visible only to its owner (the research login), so Mark's login cannot
+   bind an agent to it. `homer-admin`, as the research account, one PATCH of
+   `/api/runtimes/<RUNTIME_ID>` with `{"visibility":"public"}` (200 at the
+   2026-12-07 sitting). Then create the agent with Mark's login, permission
+   mode private: the research login can then neither read nor edit it.
 7. `homer-admin`: `sudo bash $R/research-boundary/proof-test.sh --main-room <MAIN_ROOM_ID> --research-room <RESEARCH_ROOM_ID>`
    (add `--agent-id <ID>` if the research room has more than one agent, and
    `--lan-target <IP:PORT>` for a LAN device that answers on that port).
    (`--postgres-port 54322` if the board's database listens there, as the
    main agent's proof assumes).
-   Success before the test card: exit code 3, every line `PASS` except
+   Success before the test card: exit code 3, every line `PASS` (or `INFO`) except
    `INCONCLUSIVE task-token main-room denial: not yet proved (runs with the
    first test card)`. After the controlled test card ("Task-token proof"
    below), add `--task-token-check <RESULT_FILE>`: exit code 0, `all proof
@@ -397,10 +403,11 @@ Claude request each time.
    at the start of the quoted command (pf blocks direct calls).
    Success: `ok`.
 4. `mark`: revoke the throwaway token.
-   Anthropic does not document where a `claude setup-token` token is revoked (checked 2026-12-06;
-   the official page only says the command makes a one-year token). The reported place is
-   claude.ai > Settings > Claude Code > authorization tokens; revoke the throwaway token there.
-   Reports say revocation may not always take effect at once, which is why step 5 must prove it.
+   Proved at the 2026-12-07 sitting: claude.ai > Settings > Account >
+   "Where you're logged in", the entry named "Claude Code token" > the ⋯ menu >
+   Log out. (Settings > Claude Code does not list setup tokens.) Step 5 then
+   answered "Failed to authenticate: OAuth token revoked" at once. Step 5
+   still proves it every time.
 5. `homer-admin`: repeat the command from step 3.
    Success: an authentication error, no `ok`. If it still answers, stop: the
    revocation did not work and go-live waits.
