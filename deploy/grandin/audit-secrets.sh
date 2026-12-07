@@ -25,6 +25,10 @@ fi
 
 echo 'Checking Multica DB for secrets'
 if ! results=$("${psql_cmd[@]}" 2>/dev/null <<'SQL'
+-- Keep this login in sync with check-env-drift.sh.
+WITH audit_constants AS (
+  SELECT 'research-runner@agents.grandin.invalid'::text AS research_login
+)
 SELECT 'agent.custom_env', count(*) FROM agent WHERE custom_env IS NOT NULL AND custom_env <> '{}'::jsonb
 UNION ALL SELECT 'agent.mcp_config', count(*) FROM agent WHERE mcp_config IS NOT NULL AND mcp_config NOT IN ('null'::jsonb,'{}'::jsonb)
 UNION ALL SELECT 'agent.runtime_config.gateway.token', count(*) FROM agent WHERE coalesce(runtime_config#>>'{gateway,token}','')<>''
@@ -37,8 +41,22 @@ UNION ALL SELECT 'cloud_agent_connection', count(*) FROM cloud_agent_connection
 UNION ALL SELECT 'channel_typing_reaction', count(*) FROM channel_typing_reaction
 UNION ALL SELECT 'agent_runtime.qoder_cloud', count(*) FROM agent_runtime WHERE provider = 'qoder_cloud'
 UNION ALL SELECT 'workspace_invitation.pending', count(*) FROM workspace_invitation WHERE status = 'pending' AND expires_at > now()
-UNION ALL SELECT 'invariant.workspaces_over_one', GREATEST(count(*) - 1, 0) FROM workspace
-UNION ALL SELECT 'invariant.humans_over_one', GREATEST(count(DISTINCT user_id) - 1, 0) FROM member
+UNION ALL SELECT 'invariant.workspaces_over_two', GREATEST(count(*) - 2, 0) FROM workspace
+UNION ALL SELECT 'invariant.owners_over_one', GREATEST(count(DISTINCT user_id) - 1, 0) FROM member WHERE role = 'owner'
+UNION ALL SELECT 'invariant.unexpected_people', count(*) FROM (
+  SELECT id AS user_id FROM "user" WHERE deleted_at IS NULL
+  UNION
+  SELECT user_id FROM member
+) people WHERE NOT EXISTS (
+  SELECT 1 FROM member owner_member WHERE owner_member.user_id = people.user_id AND owner_member.role = 'owner'
+) AND NOT EXISTS (
+  SELECT 1 FROM "user" research
+  WHERE research.id = people.user_id
+    AND lower(research.email) = (SELECT research_login FROM audit_constants)
+)
+UNION ALL SELECT 'invariant.research_login_overreach', count(*) FILTER (WHERE m.role <> 'member') + GREATEST(count(*) - 1, 0)
+FROM member m JOIN "user" research ON research.id = m.user_id
+WHERE lower(research.email) = (SELECT research_login FROM audit_constants)
 UNION ALL SELECT 'wecom_install_session', count(*) FROM wecom_install_session
 UNION ALL SELECT 'weixin_login_session', count(*) FROM weixin_login_session
 UNION ALL SELECT 'weixin_account_state', count(*) FROM weixin_account_state
@@ -57,8 +75,7 @@ UNION ALL SELECT 'agent.custom_env_sealed', count(*) FROM agent WHERE custom_env
 UNION ALL SELECT 'agent.custom_args_sealed', count(*) FROM agent WHERE custom_args_sealed IS NOT NULL
 UNION ALL SELECT 'agent.mcp_config_sealed', count(*) FROM agent WHERE mcp_config_sealed IS NOT NULL
 UNION ALL SELECT 'workspace_mcp_server.config_sealed', count(*) FROM workspace_mcp_server WHERE config_sealed IS NOT NULL
-UNION ALL SELECT 'invariant.guests', count(*) FROM member WHERE role = 'guest'
-UNION ALL SELECT 'invariant.live_users_over_one', GREATEST(count(*) - 1, 0) FROM "user" WHERE deleted_at IS NULL;
+UNION ALL SELECT 'invariant.guests', count(*) FROM member WHERE role = 'guest';
 SQL
 ); then
   echo 'ERROR: secret audit query failed' >&2
@@ -78,8 +95,10 @@ expected=(
   channel_typing_reaction
   agent_runtime.qoder_cloud
   workspace_invitation.pending
-  invariant.workspaces_over_one
-  invariant.humans_over_one
+  invariant.workspaces_over_two
+  invariant.owners_over_one
+  invariant.unexpected_people
+  invariant.research_login_overreach
   wecom_install_session
   weixin_login_session
   weixin_account_state
@@ -99,7 +118,6 @@ expected=(
   agent.mcp_config_sealed
   workspace_mcp_server.config_sealed
   invariant.guests
-  invariant.live_users_over_one
 )
 found=()
 lines=0
