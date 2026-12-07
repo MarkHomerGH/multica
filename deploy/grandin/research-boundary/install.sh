@@ -302,7 +302,8 @@ preflight() {
     /sbin/pfctl -nf /etc/pf.conf >/dev/null || preflight_fail 'current /etc/pf.conf does not parse'
     # A whole reload follows; it must not be able to drop a live-only main rule.
     pf_main_matches_conf "$WORK" || preflight_fail 'the live main pf ruleset differs from what /etc/pf.conf loads (lines above)'
-    [[ -z $(proxy_listeners "$PROXY_PORT") ]] \
+    PL=$(proxy_listeners "$PROXY_PORT") || preflight_fail 'cannot read TCP listeners'
+    [[ -z $PL ]] \
       || preflight_fail "something already listens on TCP port $PROXY_PORT; choose another --proxy-port or stop it"
     RESEARCH_TMP=$(sudo -u $U /usr/bin/getconf DARWIN_USER_TEMP_DIR) || preflight_fail 'no Darwin temp dir for the account'
     RESEARCH_TMP=$(cd "$RESEARCH_TMP" && pwd -P) || preflight_fail 'account temp dir unreachable'

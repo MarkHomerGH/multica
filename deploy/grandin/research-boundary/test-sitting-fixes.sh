@@ -44,6 +44,8 @@ sed -n '/^authentication_authority_state() {/,/^}/p' "$HERE/../setup-research-ac
 sed -n '/^pf_without_notices() {/,/^}/p' "$HERE/install.sh" > "$TMP/install-functions.sh"
 sed 's@/usr/bin/awk@awk@g' "$HERE/proxy-listen.sh" > "$TMP/proxy-functions.sh"
 sed -n '/^agent_record_denial() {/,/^}/p' "$HERE/proof-test.sh" > "$TMP/proof-functions.sh"
+sed -n '/^owner_cli() {/,/^}/p' "$HERE/proof-test.sh" >> "$TMP/proof-functions.sh"
+AGENT_FIELDS=$(sed -n "/^AGENT_FIELDS='/,/^print(.*keys))'/p" "$HERE/proof-test.sh" | sed "1s/^AGENT_FIELDS='//; \$s/'\$//")
 source "$TMP/account-functions.sh"
 source "$TMP/install-functions.sh"
 source "$TMP/proxy-functions.sh"
@@ -83,9 +85,6 @@ case_result 'ALTQ-only capture cannot compare equal' "$(if pf_without_notices "$
 AWK_FAIL=1; export AWK_FAIL
 case_result 'normalizer awk failure is nonzero' "$(if pf_without_notices "$TMP/pf-before" "$TMP/failed-normalized"; then echo 0; else echo 1; fi)"
 AWK_FAIL=0; export AWK_FAIL
-PFCTL_MODE=error; export PFCTL_MODE
-rc=0; pfctl -a multica-agent -sr > "$TMP/pf-error" 2>&1 || rc=$?
-case_result 'pfctl read error is nonzero' "$([[ $rc -ne 0 ]] && echo 1 || echo 0)"
 
 LSOF_MODE=good; AWK_FAIL=0; export LSOF_MODE AWK_FAIL
 got=$(proxy_listen_state 8765 501); case_result 'valid proxy listener is ok' "$([[ $got == ok ]] && echo 1 || echo 0)"
@@ -98,6 +97,20 @@ case_result 'lsof error differs from no listeners' "$([[ $rc -ne 0 && $got == er
 LSOF_MODE=none; export LSOF_MODE
 rc=0; got=$(proxy_listen_state 8765 501) || rc=$?
 case_result 'no listeners reports none' "$([[ $rc -ne 0 && $got == none ]] && echo 1 || echo 0)"
+
+# Execute the install preflight's listener decision without running install.
+sed -n '/^    PL=$(proxy_listeners /,/^      || preflight_fail /p' "$HERE/install.sh" > "$TMP/listener-preflight.sh"
+preflight_fail() { echo "preflight: FAIL: $*"; exit 1; }
+PROXY_PORT=8765
+LSOF_MODE=error; export LSOF_MODE
+rc=0; got=$(source "$TMP/listener-preflight.sh") || rc=$?
+case_result 'preflight rejects listener read error' "$([[ $rc -ne 0 && $got == *'cannot read TCP listeners'* ]] && echo 1 || echo 0)"
+LSOF_MODE=none; export LSOF_MODE
+rc=0; got=$(source "$TMP/listener-preflight.sh") || rc=$?
+case_result 'preflight accepts no listeners' "$([[ $rc -eq 0 ]] && echo 1 || echo 0)"
+LSOF_MODE=good; export LSOF_MODE
+rc=0; got=$(source "$TMP/listener-preflight.sh") || rc=$?
+case_result 'preflight rejects occupied listener' "$([[ $rc -ne 0 && $got == *'something already listens'* ]] && echo 1 || echo 0)"
 
 # Execute the exact embedded classifier with synthetic ps output and a fake
 # libproc. Its args match distnoted, while proc_pidpath reports a wrong binary.
@@ -134,23 +147,83 @@ FAKE_PS='77 1 501 /usr/sbin/distnoted agent'; FAKE_EXE=''; export FAKE_PS FAKE_E
 got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
 case_result 'unreadable distnoted executable is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
 
-got=$(agent_record_denial read 1 4)
+case_result 'real libproc proc_pidpath resolves this process' "$(python3 - <<'PY'
+import ctypes, os
+libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+libproc.proc_pidpath.restype = ctypes.c_int
+buf = ctypes.create_string_buffer(4096)
+print(int(libproc.proc_pidpath(os.getpid(), buf, len(buf)) > 0))
+PY
+)"
+
+python3 - "$TMP" <<'PY'
+import json, os, sys
+base = dict(id='agent-1', workspace_id='room-1', runtime_id='runtime-1',
+            model='claude-sonnet', thinking_level='medium', max_concurrent_tasks=2,
+            permission_mode='private', visibility='private', owner_id='owner-1', archived_at=None)
+variants = {'valid': {}, 'missing': {'remove': 'owner_id'},
+            'archived': {'archived_at': '2026-01-01T00:00:00Z'},
+            'empty': {'model': ''}, 'wrong-runtime': {'runtime_id': 'runtime-2'}}
+for name, changes in variants.items():
+    record = base.copy()
+    record.update({k: v for k, v in changes.items() if k != 'remove'})
+    if 'remove' in changes:
+        del record[changes['remove']]
+    with open(os.path.join(sys.argv[1], name + '.json'), 'w') as out:
+        json.dump(record, out)
+PY
+case_result 'AGENT_FIELDS extracted from proof' "$([[ -n $AGENT_FIELDS ]] && echo 1 || echo 0)"
+rc=0; got=$(python3 -c "$AGENT_FIELDS" "$TMP/missing.json") || rc=$?
+case_result 'AGENT_FIELDS rejects missing key' "$([[ $rc -ne 0 ]] && echo 1 || echo 0)"
+got=$(python3 -c "$AGENT_FIELDS" "$TMP/archived.json")
+case_result 'AGENT_FIELDS exposes archived record' "$([[ $got == *2026-01-01T00:00:00Z ]] && echo 1 || echo 0)"
+got=$(python3 -c "$AGENT_FIELDS" "$TMP/empty.json")
+case_result 'AGENT_FIELDS exposes empty string' "$([[ $got == *'  medium'* ]] && echo 1 || echo 0)"
+got=$(python3 -c "$AGENT_FIELDS" "$TMP/wrong-runtime.json")
+case_result 'AGENT_FIELDS exposes wrong runtime id' "$([[ $got == *' runtime-2 '* ]] && echo 1 || echo 0)"
+
+: > "$TMP/daemon.err"
+got=$(agent_record_denial read 1 4 "$TMP/daemon.err")
 case_result 'owner pass and daemon exit 4 passes read denial' "$([[ $got == PASS* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial edit 1 4)
+got=$(agent_record_denial edit 1 4 "$TMP/daemon.err")
 case_result 'owner pass and daemon exit 4 passes edit denial' "$([[ $got == PASS* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial read 1 3)
+got=$(agent_record_denial read 1 3 "$TMP/daemon.err")
 case_result 'daemon exit 3 passes read denial' "$([[ $got == PASS* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial read 0 4)
+printf 'Your session has expired or you are not signed in.\n' > "$TMP/daemon.err"
+got=$(agent_record_denial read 1 3 "$TMP/daemon.err")
+case_result 'exit 3 with 401 wording makes read inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial edit 1 3 "$TMP/daemon.err")
+case_result 'exit 3 with 401 wording makes edit inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial read 0 4 "$TMP/daemon.err")
 case_result 'owner fail makes read inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial edit 0 4)
+got=$(agent_record_denial edit 0 4 "$TMP/daemon.err")
 case_result 'owner fail makes edit inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial read 1 0)
+got=$(agent_record_denial read 1 0 "$TMP/daemon.err")
 case_result 'daemon successful read fails' "$([[ $got == FAIL* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial edit 1 0)
+got=$(agent_record_denial edit 1 0 "$TMP/daemon.err")
 case_result 'daemon successful edit fails' "$([[ $got == FAIL* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial read 1 1)
+got=$(agent_record_denial read 1 1 "$TMP/daemon.err")
 case_result 'unexpected daemon read error fails' "$([[ $got == FAIL* ]] && echo 1 || echo 0)"
-got=$(agent_record_denial edit 1 1)
+got=$(agent_record_denial edit 1 1 "$TMP/daemon.err")
 case_result 'unexpected daemon edit error is inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
+BIN_TRUSTED=0
+rc=0; owner_cli "$TMP/owner-guard.json" user profile get --output json || rc=$?
+case_result 'untrusted binary blocks owner_cli before sudo' "$([[ $rc -ne 0 && ! -e $TMP/owner-guard.json ]] && echo 1 || echo 0)"
+
+# The board decision block is extracted intact. Its research CLI is a local
+# function so these cases exercise only the gate, never the installed CLI.
+sed -n '/^  if \[\[ $RESEARCH_LIST_OK -eq 1 && $OWNER_OK -eq 1 \]\]; then/,/^  fi$/p' \
+  "$HERE/proof-test.sh" > "$TMP/agent-gate.sh"
+research_cli() { printf 'refused\n' > "$1.err"; return 4; }
+SCRATCH=$TMP AGENT_ID=agent-1 RESEARCH_ROOM=room-1 A_MAX=2 OWNER_OK=1
+RESEARCH_LIST_OK=0
+got=$(source "$TMP/agent-gate.sh")
+case_result 'failed research card list makes both agent checks inconclusive' \
+  "$( [[ $(printf '%s\n' "$got" | grep -Ec '^INCONCLUSIVE daemon login (read|edit) of research agent record') == 2 ]] && echo 1 || echo 0 )"
+RESEARCH_LIST_OK=1
+got=$(source "$TMP/agent-gate.sh")
+case_result 'successful research card list allows real refusal checks' \
+  "$( [[ $(printf '%s\n' "$got" | grep -Ec '^PASS daemon login cannot (read|edit) the research agent record') == 2 ]] && echo 1 || echo 0 )"
 
 if [[ $BAD -eq 0 ]]; then echo "ALL PASS ($N cases)"; else echo "FAIL $BAD of $N cases"; exit 1; fi

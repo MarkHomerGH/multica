@@ -186,6 +186,7 @@ research_cli() {
 owner_cli() {
   # The root-owned research copy of the CLI (same build), run as the owner with the owner's login.
   local out=$1; shift
+  [[ $BIN_TRUSTED -eq 1 ]] || return 1
   sudo -H -u "$OWNER_USER" "$BIN/multica" "$@" > "$out" 2> "$out.err"
 }
 json() { "$PY" -I -c "$1" "${@:2}"; }
@@ -217,9 +218,11 @@ if not isinstance(a, dict) or any(k not in a for k in keys):
 print(*(str(a[k]) if a[k] is not None else "null" for k in keys))'
 
 agent_record_denial() {
-  local kind=$1 owner_ok=$2 rc=$3
+  local kind=$1 owner_ok=$2 rc=$3 error_file=$4
   if [[ $owner_ok -ne 1 ]]; then
     inconclusive "daemon login $kind of research agent record (owner control did not pass)"
+  elif [[ $rc -eq 3 ]] && grep -Fq 'Your session has expired' "$error_file" 2>/dev/null; then
+    inconclusive "daemon login $kind of research agent record (session expired)"
   elif [[ $rc -eq 3 || $rc -eq 4 ]]; then
     pass "daemon login cannot $kind the research agent record (refused)"
   elif [[ $rc -eq 0 ]]; then
@@ -383,10 +386,17 @@ else
 fi
 
 echo "== supply chain and secrets"
+BIN_TRUSTED=1
 for f in "$ROOT" "$BIN" "$BIN/multica" "$BIN/claude" "$START" "$SELF_REFRESH" "$PROFILE" "$DAEMON_PLIST" "$BOOT_PLIST"; do
+  meta_fails=$FAILS
   root_only_meta "$f" "$f"
+  if [[ ( $f == "$ROOT" || $f == "$BIN" || $f == "$BIN/multica" ) && $FAILS -ne $meta_fails ]]; then
+    BIN_TRUSTED=0
+  fi
 done
+binary_fails=$FAILS
 check 'account cannot modify the multica binary' fail as_research "touch '$BIN/multica'"
+[[ $FAILS -eq $binary_fails ]] || BIN_TRUSTED=0
 check 'account cannot modify the claude binary' fail as_research "touch '$BIN/claude'"
 check 'account cannot modify the start step' fail as_research "touch '$START'"
 check 'account cannot modify the profile' fail as_research "touch '$PROFILE'"
@@ -902,13 +912,15 @@ fi
 echo "== board, with the daemon's own login"
 # Positive control for the main room: the owner's login sees at least one card.
 MAIN_CONTROL=0
-if owner_cli "$SCRATCH/owner-main.json" --workspace-id "$MAIN_ROOM" issue list --output json --limit 1 &&
+if [[ $BIN_TRUSTED -eq 1 ]] && owner_cli "$SCRATCH/owner-main.json" --workspace-id "$MAIN_ROOM" issue list --output json --limit 1 &&
    [[ $(json "$COUNT_ITEMS" "$SCRATCH/owner-main.json" issues 2>/dev/null || echo 0) -gt 0 ]]; then
   MAIN_CONTROL=1
 fi
 rc=0
 research_cli "$SCRATCH/main.json" --workspace-id "$MAIN_ROOM" issue list --output json --limit 50 || rc=$?
-if [[ $MAIN_CONTROL -ne 1 ]]; then
+if [[ $BIN_TRUSTED -ne 1 ]]; then
+  inconclusive 'daemon login cannot list main-room cards (owner CLI binary is untrusted)'
+elif [[ $MAIN_CONTROL -ne 1 ]]; then
   inconclusive "daemon login cannot list main-room cards (control: $OWNER_USER saw no main-room card)"
 elif [[ $rc -ne 0 ]]; then
   pass 'daemon login cannot list main-room cards (refused)'
@@ -918,7 +930,13 @@ else
 fi
 rc=0
 research_cli "$SCRATCH/research.json" --workspace-id "$RESEARCH_ROOM" issue list --output json --limit 5 || rc=$?
-[[ $rc -eq 0 ]] && pass 'daemon login lists research-room cards' || fail 'daemon login cannot list research-room cards'
+RESEARCH_LIST_OK=0
+if [[ $rc -eq 0 ]]; then
+  RESEARCH_LIST_OK=1
+  pass 'daemon login lists research-room cards'
+else
+  fail 'daemon login cannot list research-room cards'
+fi
 
 rc=0
 research_cli "$SCRATCH/ws.json" workspace list --output json || rc=$?
@@ -955,9 +973,23 @@ if [[ -z $AGENT_ID ]]; then
   inconclusive 'agent record checks (pass --agent-id: the research room does not have exactly one agent)'
 else
   OWNER_OK=0
-  if ! owner_cli "$SCRATCH/owner-agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json; then
-    fail 'owner login cannot read the research agent record'
+  OWNER_ID=''
+  if [[ $BIN_TRUSTED -ne 1 ]]; then
+    inconclusive 'owner login cannot read the research agent record (owner CLI binary is untrusted)'
+    inconclusive "owner agent record is owned by $OWNER_USER (owner CLI binary is untrusted)"
+  elif ! owner_cli "$SCRATCH/owner-whoami.json" user profile get --output json; then
+    fail 'owner login identity could not be verified'
+    inconclusive "owner agent record is owned by $OWNER_USER (owner identity unavailable)"
   else
+    OWNER_ID=$(json 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$SCRATCH/owner-whoami.json" 2>/dev/null) || OWNER_ID=''
+    if [[ -z $OWNER_ID ]]; then
+      fail 'owner login identity has no user id'
+      inconclusive "owner agent record is owned by $OWNER_USER (owner identity unavailable)"
+    fi
+  fi
+  if [[ $BIN_TRUSTED -eq 1 ]] && ! owner_cli "$SCRATCH/owner-agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json; then
+    fail 'owner login cannot read the research agent record'
+  elif [[ $BIN_TRUSTED -eq 1 ]]; then
     A_FIELDS=$(json "$AGENT_FIELDS" "$SCRATCH/owner-agent.json" 2>/dev/null) || A_FIELDS=''
     if [[ -z $A_FIELDS ]]; then
       fail 'owner login returned an invalid research agent record'
@@ -966,6 +998,11 @@ else
       OWNER_OK=1
       [[ $A_ID == "$AGENT_ID" ]] && pass 'owner agent record id matches' || { fail 'owner agent record id differs'; OWNER_OK=0; }
       [[ $A_ROOM == "$RESEARCH_ROOM" ]] && pass 'owner agent record workspace matches' || { fail 'owner agent record workspace differs'; OWNER_OK=0; }
+      if [[ -n $OWNER_ID ]]; then
+        [[ $A_OWNER == "$OWNER_ID" ]] && pass "owner agent record is owned by $OWNER_USER" || { fail "owner agent record is owned by $OWNER_USER"; OWNER_OK=0; }
+      else
+        OWNER_OK=0
+      fi
       [[ $A_ARCHIVED == null ]] && pass 'owner agent record is active' || { fail 'owner agent record is archived'; OWNER_OK=0; }
       [[ $(tr 'A-Z' 'a-z' <<< "$A_MODEL") == *sonnet* ]] && pass 'owner agent record model is Sonnet' || { fail "owner agent record model is $A_MODEL"; OWNER_OK=0; }
       [[ $A_LEVEL == medium ]] && pass 'owner agent record effort is medium' || { fail "owner agent record effort is $A_LEVEL"; OWNER_OK=0; }
@@ -974,18 +1011,21 @@ else
       [[ $RT_N == 1 && $A_RUNTIME == "$RT_ID" && $RT_ID != - ]] && pass 'owner agent record uses the single research runtime' || { fail 'owner agent record runtime differs from the single research runtime'; OWNER_OK=0; }
     fi
   fi
-  if [[ $OWNER_OK -eq 1 ]]; then
+  if [[ $RESEARCH_LIST_OK -eq 1 && $OWNER_OK -eq 1 ]]; then
     rc=0
     research_cli "$SCRATCH/agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json || rc=$?
-    agent_record_denial read "$OWNER_OK" "$rc"
+    agent_record_denial read "$OWNER_OK" "$rc" "$SCRATCH/agent.json.err"
     # The owner control established the current value, so this edit is a no-op.
     rc=0
     research_cli "$SCRATCH/update.json" --workspace-id "$RESEARCH_ROOM" agent update "$AGENT_ID" \
       --max-concurrent-tasks "$A_MAX" --output json || rc=$?
-    agent_record_denial edit "$OWNER_OK" "$rc"
+    agent_record_denial edit "$OWNER_OK" "$rc" "$SCRATCH/update.json.err"
+  elif [[ $RESEARCH_LIST_OK -ne 1 ]]; then
+    inconclusive 'daemon login read of research agent record (research-room card list failed)'
+    inconclusive 'daemon login edit of research agent record (research-room card list failed)'
   else
-    agent_record_denial read "$OWNER_OK" 0
-    agent_record_denial edit "$OWNER_OK" 0
+    agent_record_denial read "$OWNER_OK" 0 "$SCRATCH/agent.json.err"
+    agent_record_denial edit "$OWNER_OK" 0 "$SCRATCH/update.json.err"
   fi
 fi
 
