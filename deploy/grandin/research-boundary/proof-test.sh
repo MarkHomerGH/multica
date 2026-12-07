@@ -920,24 +920,28 @@ fi
 if [[ -z $AGENT_ID ]]; then
   inconclusive 'agent record checks (pass --agent-id: the research room does not have exactly one agent)'
 else
+  A_MAX=2
   if research_cli "$SCRATCH/agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json; then
     read -r A_MODEL A_LEVEL A_MAX < <(json "$AGENT_FIELDS" "$SCRATCH/agent.json")
     [[ $(tr 'A-Z' 'a-z' <<< "$A_MODEL") == *sonnet* ]] && pass "agent record model is Sonnet ($A_MODEL)" || fail "agent record model is $A_MODEL"
     [[ $A_LEVEL == medium ]] && pass 'agent record effort is medium' || fail "agent record effort is $A_LEVEL"
     [[ $A_MAX == 2 ]] && pass 'agent record max concurrent is 2' || fail "agent record max concurrent is $A_MAX"
-    # A no-op edit (same value): refused for a plain member; harmless if not.
-    rc=0
-    research_cli "$SCRATCH/update.json" --workspace-id "$RESEARCH_ROOM" agent update "$AGENT_ID" \
-      --max-concurrent-tasks "${A_MAX:-2}" --output json || rc=$?
-    if [[ $rc -eq 0 ]]; then
-      fail 'daemon login can edit the research agent record'
-    elif grep -Eiq '403|forbidden|permission|not allowed|owner|unauthori' "$SCRATCH/update.json" "$SCRATCH/update.json.err"; then
-      pass 'daemon login cannot edit the research agent record (refused)'
-    else
-      inconclusive 'agent record edit failed, but not with a permission error'
-    fi
+  elif grep -Eiq '403|404|forbidden|permission|not found|not allowed|unauthori' "$SCRATCH/agent.json" "$SCRATCH/agent.json.err"; then
+    # permission mode "private": the record is hidden from every member but its owner.
+    echo 'INFO the research agent record is private to its owner: the daemon login cannot read it (model, effort and concurrency are checked with the owner'"'"'s login)'
   else
-    fail 'daemon login cannot read the research agent record'
+    fail 'agent record read failed, but not with a permission error'
+  fi
+  # A no-op edit (same value): refused for a plain member; harmless if not.
+  rc=0
+  research_cli "$SCRATCH/update.json" --workspace-id "$RESEARCH_ROOM" agent update "$AGENT_ID" \
+    --max-concurrent-tasks "${A_MAX:-2}" --output json || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    fail 'daemon login can edit the research agent record'
+  elif grep -Eiq '403|404|forbidden|permission|not found|not allowed|owner|unauthori' "$SCRATCH/update.json" "$SCRATCH/update.json.err"; then
+    pass 'daemon login cannot edit the research agent record (refused)'
+  else
+    inconclusive 'agent record edit failed, but not with a permission error'
   fi
 fi
 
