@@ -1,0 +1,156 @@
+#!/bin/bash
+# Offline regression checks for the sitting repairs. No privileged script runs.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir "$TMP/bin"
+export PATH="$TMP/bin:$PATH"
+
+cat > "$TMP/bin/dscl" <<'STUB'
+#!/bin/bash
+case $DSCL_MODE in
+  missing) echo 'No such key: AuthenticationAuthority' >&2 ;;
+  present) echo 'AuthenticationAuthority: ;ShadowHash;' ;;
+  unanchored) echo 'OtherKey: AuthenticationAuthority: ;ShadowHash;' ;;
+  error) echo 'Directory service unavailable' >&2; exit 1 ;;
+esac
+STUB
+cat > "$TMP/bin/lsof" <<'STUB'
+#!/bin/bash
+case $LSOF_MODE in
+  good) printf 'u501\nn127.0.0.1:8765\n' ;;
+  none) exit 1 ;;
+  error) echo 'lsof could not inspect sockets' >&2; exit 1 ;;
+esac
+STUB
+cat > "$TMP/bin/awk" <<'STUB'
+#!/bin/bash
+if [[ ${AWK_FAIL:-0} == 1 ]]; then exit 1; fi
+exec /usr/bin/awk "$@"
+STUB
+cat > "$TMP/bin/pfctl" <<'STUB'
+#!/bin/bash
+case $PFCTL_MODE in
+  good) printf 'pass out quick\n'; printf 'No ALTQ support in kernel\nALTQ related functions disabled\n' >&2 ;;
+  error) echo 'pfctl read failed' >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$TMP/bin/"*
+
+# Load only the production functions under test. The proxy copy replaces the
+# absolute awk executable with the PATH stub so its failure can be injected.
+sed -n '/^authentication_authority_state() {/,/^}/p' "$HERE/../setup-research-account.sh" > "$TMP/account-functions.sh"
+sed -n '/^pf_without_notices() {/,/^}/p' "$HERE/install.sh" > "$TMP/install-functions.sh"
+sed 's@/usr/bin/awk@awk@g' "$HERE/proxy-listen.sh" > "$TMP/proxy-functions.sh"
+sed -n '/^agent_record_denial() {/,/^}/p' "$HERE/proof-test.sh" > "$TMP/proof-functions.sh"
+source "$TMP/account-functions.sh"
+source "$TMP/install-functions.sh"
+source "$TMP/proxy-functions.sh"
+source "$TMP/proof-functions.sh"
+PROXY_LSOF="$TMP/bin/lsof"
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; }
+inconclusive() { echo "INCONCLUSIVE $1"; }
+
+N=0 BAD=0
+case_result() {
+  local name=$1 result=$2
+  N=$((N+1))
+  if [[ $result == 1 ]]; then echo "PASS $name"; else echo "FAIL $name: assertion failed"; BAD=$((BAD+1)); fi
+}
+
+DSCL_MODE=missing; export DSCL_MODE
+got=$(authentication_authority_state sample); case_result 'dscl missing key is absent' "$([[ $got == absent ]] && echo 1 || echo 0)"
+DSCL_MODE=present; export DSCL_MODE
+got=$(authentication_authority_state sample); case_result 'dscl anchored field is present' "$([[ $got == present ]] && echo 1 || echo 0)"
+DSCL_MODE=unanchored; export DSCL_MODE
+rc=0; got=$(authentication_authority_state sample) || rc=$?
+case_result 'unanchored dscl field fails' "$([[ $rc -ne 0 && $got == error ]] && echo 1 || echo 0)"
+DSCL_MODE=error; export DSCL_MODE
+rc=0; got=$(authentication_authority_state sample) || rc=$?
+case_result 'dscl error fails' "$([[ $rc -ne 0 && $got == error ]] && echo 1 || echo 0)"
+
+PFCTL_MODE=good; export PFCTL_MODE
+pfctl -a multica-agent -sr > "$TMP/pf-before" 2>&1
+printf 'pass out quick\n' > "$TMP/pf-after"
+pf_without_notices "$TMP/pf-before" "$TMP/pf-normalized"
+case_result 'only ALTQ notices stripped' "$(cmp -s "$TMP/pf-normalized" "$TMP/pf-after" && echo 1 || echo 0)"
+: > "$TMP/empty"
+case_result 'empty capture cannot compare equal' "$(if pf_without_notices "$TMP/empty" "$TMP/empty-normalized"; then echo 0; else echo 1; fi)"
+printf 'No ALTQ support in kernel\nALTQ related functions disabled\n' > "$TMP/notices-only"
+case_result 'ALTQ-only capture cannot compare equal' "$(if pf_without_notices "$TMP/notices-only" "$TMP/notices-normalized"; then echo 0; else echo 1; fi)"
+AWK_FAIL=1; export AWK_FAIL
+case_result 'normalizer awk failure is nonzero' "$(if pf_without_notices "$TMP/pf-before" "$TMP/failed-normalized"; then echo 0; else echo 1; fi)"
+AWK_FAIL=0; export AWK_FAIL
+PFCTL_MODE=error; export PFCTL_MODE
+rc=0; pfctl -a multica-agent -sr > "$TMP/pf-error" 2>&1 || rc=$?
+case_result 'pfctl read error is nonzero' "$([[ $rc -ne 0 ]] && echo 1 || echo 0)"
+
+LSOF_MODE=good; AWK_FAIL=0; export LSOF_MODE AWK_FAIL
+got=$(proxy_listen_state 8765 501); case_result 'valid proxy listener is ok' "$([[ $got == ok ]] && echo 1 || echo 0)"
+AWK_FAIL=1; export AWK_FAIL
+rc=0; got=$(proxy_listen_state 8765 501) || rc=$?
+case_result 'awk failure cannot print ok' "$([[ $rc -ne 0 && $got != ok ]] && echo 1 || echo 0)"
+AWK_FAIL=0; LSOF_MODE=error; export AWK_FAIL LSOF_MODE
+rc=0; got=$(proxy_listen_state 8765 501) || rc=$?
+case_result 'lsof error differs from no listeners' "$([[ $rc -ne 0 && $got == error ]] && echo 1 || echo 0)"
+LSOF_MODE=none; export LSOF_MODE
+rc=0; got=$(proxy_listen_state 8765 501) || rc=$?
+case_result 'no listeners reports none' "$([[ $rc -ne 0 && $got == none ]] && echo 1 || echo 0)"
+
+# Execute the exact embedded classifier with synthetic ps output and a fake
+# libproc. Its args match distnoted, while proc_pidpath reports a wrong binary.
+sed -n "/^PROC_TREE='/,/^print(len(daemons)/p" "$HERE/proof-test.sh" | sed "1s/^PROC_TREE='//; \$s/'\$//" > "$TMP/proc-tree.py"
+cat > "$TMP/proc-case.py" <<'PY'
+import ctypes, os, subprocess, sys
+class Result:
+    stdout = os.environ['FAKE_PS']
+subprocess.run = lambda *a, **kw: Result()
+class Lib:
+    def __init__(self):
+        def path(pid, buf, size):
+            value = os.environ['FAKE_EXE'].encode()
+            if not value:
+                return 0
+            ctypes.memmove(buf, value + b'\0', len(value) + 1)
+            return len(value)
+        self.proc_pidpath = path
+ctypes.CDLL = lambda path: Lib()
+sys.argv_file = sys.argv[1]
+sys.argv = ['proc-tree', '501', '900']
+exec(compile(open(sys.argv_file).read(), sys.argv_file, 'exec'))
+PY
+FAKE_PS='77 1 501 /usr/sbin/distnoted agent'; FAKE_EXE=/tmp/fake; export FAKE_PS FAKE_EXE
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'fake distnoted executable is outside tree' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+FAKE_EXE=/usr/sbin/distnoted; export FAKE_EXE
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'single genuine distnoted is exempt' "$([[ $got == '0 - 0 0 1 1' ]] && echo 1 || echo 0)"
+FAKE_PS=$'77 1 501 /usr/sbin/distnoted agent\n78 1 501 /usr/sbin/distnoted agent'; export FAKE_PS
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'two genuine distnoted processes are outside' "$([[ $got == '0 - 0 2 2 0' ]] && echo 1 || echo 0)"
+FAKE_PS='77 1 501 /usr/sbin/distnoted agent'; FAKE_EXE=''; export FAKE_PS FAKE_EXE
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'unreadable distnoted executable is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+
+got=$(agent_record_denial read 1 4)
+case_result 'owner pass and daemon exit 4 passes read denial' "$([[ $got == PASS* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial edit 1 4)
+case_result 'owner pass and daemon exit 4 passes edit denial' "$([[ $got == PASS* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial read 1 3)
+case_result 'daemon exit 3 passes read denial' "$([[ $got == PASS* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial read 0 4)
+case_result 'owner fail makes read inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial edit 0 4)
+case_result 'owner fail makes edit inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial read 1 0)
+case_result 'daemon successful read fails' "$([[ $got == FAIL* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial edit 1 0)
+case_result 'daemon successful edit fails' "$([[ $got == FAIL* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial read 1 1)
+case_result 'unexpected daemon read error fails' "$([[ $got == FAIL* ]] && echo 1 || echo 0)"
+got=$(agent_record_denial edit 1 1)
+case_result 'unexpected daemon edit error is inconclusive' "$([[ $got == INCONCLUSIVE* ]] && echo 1 || echo 0)"
+
+if [[ $BAD -eq 0 ]]; then echo "ALL PASS ($N cases)"; else echo "FAIL $BAD of $N cases"; exit 1; fi

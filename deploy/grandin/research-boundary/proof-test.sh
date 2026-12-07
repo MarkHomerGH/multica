@@ -184,6 +184,7 @@ research_cli() {
   in_profile "$cmdline" > "$out" 2> "$out.err"
 }
 owner_cli() {
+  # The root-owned research copy of the CLI (same build), run as the owner with the owner's login.
   local out=$1; shift
   sudo -H -u "$OWNER_USER" "$BIN/multica" "$@" > "$out" 2> "$out.err"
 }
@@ -202,7 +203,7 @@ rs=d.get("runtimes", []) if isinstance(d, dict) else d
 providers=sorted({str(r.get("provider","")) for r in rs})
 online=sum(1 for r in rs if r.get("status")=="online")
 daemons=sorted({str(r.get("daemon_id") or "-") for r in rs})
-print(len(rs), online, ",".join(providers) or "-", ",".join(daemons) or "-")'
+print(len(rs), online, ",".join(providers) or "-", ",".join(daemons) or "-", ",".join(str(r.get("id") or "-") for r in rs) or "-")'
 AGENT_PICK='import json,sys
 d=json.load(open(sys.argv[1]))
 ag=d.get("agents", []) if isinstance(d, dict) else d
@@ -210,7 +211,29 @@ ag=[a for a in ag if not a.get("archived_at")]
 print(ag[0]["id"] if len(ag)==1 else "")'
 AGENT_FIELDS='import json,sys
 a=json.load(open(sys.argv[1]))
-print(a.get("model") or "-", a.get("thinking_level") or "-", a.get("max_concurrent_tasks"))'
+keys=("id", "workspace_id", "runtime_id", "model", "thinking_level", "max_concurrent_tasks", "permission_mode", "visibility", "owner_id", "archived_at")
+if not isinstance(a, dict) or any(k not in a for k in keys):
+    sys.exit(1)
+print(*(str(a[k]) if a[k] is not None else "null" for k in keys))'
+
+agent_record_denial() {
+  local kind=$1 owner_ok=$2 rc=$3
+  if [[ $owner_ok -ne 1 ]]; then
+    inconclusive "daemon login $kind of research agent record (owner control did not pass)"
+  elif [[ $rc -eq 3 || $rc -eq 4 ]]; then
+    pass "daemon login cannot $kind the research agent record (refused)"
+  elif [[ $rc -eq 0 ]]; then
+    if [[ $kind == read ]]; then
+      fail 'research agent record is readable by the daemon login; it must be private'
+    else
+      fail 'daemon login can edit the research agent record'
+    fi
+  elif [[ $kind == read ]]; then
+    fail "daemon login agent read failed with unexpected exit $rc"
+  else
+    inconclusive "daemon login agent edit failed with unexpected exit $rc"
+  fi
+}
 
 echo "== daemon"
 check 'research daemon loaded and running' success /bin/sh -c \
@@ -223,9 +246,18 @@ check 'research daemon loaded and running' success /bin/sh -c \
 # (the start step kills every account process first).
 JOB_PID=$(launchctl print "system/$LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
 [[ $JOB_PID =~ ^[0-9]+$ ]] || JOB_PID=0
-PROC_TREE='import subprocess, sys, os
+PROC_TREE='import subprocess, sys, os, ctypes
 uid, job = int(sys.argv[1]), int(sys.argv[2])
-out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,args="], capture_output=True, text=True).stdout
+ps = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,args="], capture_output=True, text=True, check=True)
+out = ps.stdout
+libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+libproc.proc_pidpath.restype = ctypes.c_int
+def executable_path(pid):
+    buf = ctypes.create_string_buffer(4096)
+    if libproc.proc_pidpath(pid, buf, 4096) <= 0:
+        return None
+    return os.fsdecode(buf.value)
 procs = {}
 for line in out.splitlines():
     parts = line.split(None, 3)
@@ -248,7 +280,9 @@ daemons = sorted(p for p in mine if is_daemon(procs[p][2]))
 inside = [p for p in daemons if descends(p)]
 # macOS itself starts one per-user notification helper for an active account:
 # exactly "/usr/sbin/distnoted agent", parented by launchd (pid 1). Not agent code.
-system = [p for p in mine if procs[p][0] == 1 and procs[p][2] == "/usr/sbin/distnoted agent"]
+system = [p for p in mine if procs[p][0] == 1 and procs[p][2] == "/usr/sbin/distnoted agent" and executable_path(p) == "/usr/sbin/distnoted"]
+if len(system) != 1:
+    system = []
 outside = [p for p in mine if not descends(p) and p not in system]
 print(len(daemons), ",".join(map(str, daemons)) or "-", len(inside), len(outside), len(mine), len(system))'
 read -r D_COUNT D_PIDS D_INSIDE OUTSIDE_N MINE_N SYSTEM_N < <("$PY" -I -c "$PROC_TREE" "$RESEARCH_UID" "$JOB_PID" 2>/dev/null || echo 'x - 0 x x 0')
@@ -900,7 +934,7 @@ else
 fi
 rc=0
 research_cli "$SCRATCH/research-rt.json" --workspace-id "$RESEARCH_ROOM" runtime list --output json || rc=$?
-read -r RT_N RT_ONLINE RT_PROVIDERS RT_DAEMONS < <(json "$RUNTIME_SUMMARY" "$SCRATCH/research-rt.json" 2>/dev/null || echo '0 0 - -')
+read -r RT_N RT_ONLINE RT_PROVIDERS RT_DAEMONS RT_ID < <(json "$RUNTIME_SUMMARY" "$SCRATCH/research-rt.json" 2>/dev/null || echo '0 0 - - -')
 # The machine's daemon id (~/.multica/daemon.id, shared by every profile on
 # this account). Exactly one runtime may be registered in the research room,
 # online, from this id: a second daemon with its own id adds a row here.
@@ -920,28 +954,38 @@ fi
 if [[ -z $AGENT_ID ]]; then
   inconclusive 'agent record checks (pass --agent-id: the research room does not have exactly one agent)'
 else
-  A_MAX=2
-  if research_cli "$SCRATCH/agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json; then
-    read -r A_MODEL A_LEVEL A_MAX < <(json "$AGENT_FIELDS" "$SCRATCH/agent.json")
-    [[ $(tr 'A-Z' 'a-z' <<< "$A_MODEL") == *sonnet* ]] && pass "agent record model is Sonnet ($A_MODEL)" || fail "agent record model is $A_MODEL"
-    [[ $A_LEVEL == medium ]] && pass 'agent record effort is medium' || fail "agent record effort is $A_LEVEL"
-    [[ $A_MAX == 2 ]] && pass 'agent record max concurrent is 2' || fail "agent record max concurrent is $A_MAX"
-  elif grep -Eiq '403|404|forbidden|permission|not found|not allowed|unauthori' "$SCRATCH/agent.json" "$SCRATCH/agent.json.err"; then
-    # permission mode "private": the record is hidden from every member but its owner.
-    echo 'INFO the research agent record is private to its owner: the daemon login cannot read it (model, effort and concurrency are checked with the owner'"'"'s login)'
+  OWNER_OK=0
+  if ! owner_cli "$SCRATCH/owner-agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json; then
+    fail 'owner login cannot read the research agent record'
   else
-    fail 'agent record read failed, but not with a permission error'
+    A_FIELDS=$(json "$AGENT_FIELDS" "$SCRATCH/owner-agent.json" 2>/dev/null) || A_FIELDS=''
+    if [[ -z $A_FIELDS ]]; then
+      fail 'owner login returned an invalid research agent record'
+    else
+      read -r A_ID A_ROOM A_RUNTIME A_MODEL A_LEVEL A_MAX A_PERMISSION A_VISIBILITY A_OWNER A_ARCHIVED <<< "$A_FIELDS"
+      OWNER_OK=1
+      [[ $A_ID == "$AGENT_ID" ]] && pass 'owner agent record id matches' || { fail 'owner agent record id differs'; OWNER_OK=0; }
+      [[ $A_ROOM == "$RESEARCH_ROOM" ]] && pass 'owner agent record workspace matches' || { fail 'owner agent record workspace differs'; OWNER_OK=0; }
+      [[ $A_ARCHIVED == null ]] && pass 'owner agent record is active' || { fail 'owner agent record is archived'; OWNER_OK=0; }
+      [[ $(tr 'A-Z' 'a-z' <<< "$A_MODEL") == *sonnet* ]] && pass 'owner agent record model is Sonnet' || { fail "owner agent record model is $A_MODEL"; OWNER_OK=0; }
+      [[ $A_LEVEL == medium ]] && pass 'owner agent record effort is medium' || { fail "owner agent record effort is $A_LEVEL"; OWNER_OK=0; }
+      [[ $A_MAX == 2 ]] && pass 'owner agent record max concurrent is 2' || { fail "owner agent record max concurrent is $A_MAX"; OWNER_OK=0; }
+      [[ $A_PERMISSION == private ]] && pass 'owner agent record permission mode is private' || { fail "owner agent record permission mode is $A_PERMISSION"; OWNER_OK=0; }
+      [[ $RT_N == 1 && $A_RUNTIME == "$RT_ID" && $RT_ID != - ]] && pass 'owner agent record uses the single research runtime' || { fail 'owner agent record runtime differs from the single research runtime'; OWNER_OK=0; }
+    fi
   fi
-  # A no-op edit (same value): refused for a plain member; harmless if not.
-  rc=0
-  research_cli "$SCRATCH/update.json" --workspace-id "$RESEARCH_ROOM" agent update "$AGENT_ID" \
-    --max-concurrent-tasks "${A_MAX:-2}" --output json || rc=$?
-  if [[ $rc -eq 0 ]]; then
-    fail 'daemon login can edit the research agent record'
-  elif grep -Eiq '403|404|forbidden|permission|not found|not allowed|owner|unauthori' "$SCRATCH/update.json" "$SCRATCH/update.json.err"; then
-    pass 'daemon login cannot edit the research agent record (refused)'
+  if [[ $OWNER_OK -eq 1 ]]; then
+    rc=0
+    research_cli "$SCRATCH/agent.json" --workspace-id "$RESEARCH_ROOM" agent get "$AGENT_ID" --output json || rc=$?
+    agent_record_denial read "$OWNER_OK" "$rc"
+    # The owner control established the current value, so this edit is a no-op.
+    rc=0
+    research_cli "$SCRATCH/update.json" --workspace-id "$RESEARCH_ROOM" agent update "$AGENT_ID" \
+      --max-concurrent-tasks "$A_MAX" --output json || rc=$?
+    agent_record_denial edit "$OWNER_OK" "$rc"
   else
-    inconclusive 'agent record edit failed, but not with a permission error'
+    agent_record_denial read "$OWNER_OK" 0
+    agent_record_denial edit "$OWNER_OK" 0
   fi
 fi
 

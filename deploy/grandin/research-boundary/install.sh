@@ -168,10 +168,12 @@ verify_pf_rules() {
     grep -Eq -- "${want[$i]}" <<< "${got[$i]}" || { echo "anchor rule $((i + 1)) is not the expected one: ${got[$i]}" >&2; return 1; }
   done
 }
-# pf_without_notices FILE: FILE minus pfctl's ALTQ notices (printed on stderr
-# once pf is enabled, so a 2>&1 capture before and after enabling differs).
+# pf_without_notices INPUT OUTPUT: reject missing/empty captures and write a
+# checked regular file with only pfctl's two exact ALTQ notices removed.
 pf_without_notices() {
-  grep -Ev '^(No ALTQ support in kernel|ALTQ related functions disabled)$' "$1" || true
+  [[ -f $1 && -r $1 && -s $1 ]] || return 1
+  awk '$0 != "No ALTQ support in kernel" && $0 != "ALTQ related functions disabled"' "$1" > "$2" || return 1
+  [[ -f $2 && -s $2 ]]
 }
 # verify_pf_table FILE: one table entry per line (`pfctl -t ... -T show`
 # indents them); the set must be exactly PF_PRIVATE_NETS.
@@ -338,7 +340,13 @@ run install -d -o root -g wheel -m 0700 "$RECEIPT"
 capture "$RECEIPT/pf-info.txt" pfctl -s info
 capture "$RECEIPT/pf-rules.txt" pfctl -sr
 capture "$RECEIPT/hazmat-agent-rules.txt" pfctl -a agent -sr
-capture "$RECEIPT/multica-agent-rules-before.txt" pfctl -a multica-agent -sr
+say "pfctl -a multica-agent -sr > $RECEIPT/multica-agent-rules-before.txt"
+if [[ $DRY -eq 0 ]]; then
+  pfctl -a multica-agent -sr > "$RECEIPT/multica-agent-rules-before.txt" 2>&1 \
+    || fail_install 'cannot read multica-agent anchor before pf reload'
+  [[ -s $RECEIPT/multica-agent-rules-before.txt ]] \
+    || fail_install 'multica-agent anchor capture before pf reload is empty'
+fi
 # Complete effective ruleset before any pf change: main rules and NAT, every
 # anchor pfctl -sA lists (recursing with pfctl -a <anchor> -sA), and each
 # anchor's own rules. The guarded reload compares against this too.
@@ -431,9 +439,13 @@ if [[ $DRY -eq 0 ]]; then
   pfctl -a "$ANCHOR" -t "$PF_SELF_TABLE" -T show > "$RECEIPT/multica-research-self.txt" 2>/dev/null \
     || fail_install "cannot read table <$PF_SELF_TABLE> in the research anchor"
   verify_pf_self_table "$RECEIPT/multica-research-self.txt" || fail_install 'research anchor self table does not verify'
-  pfctl -a multica-agent -sr > "$RECEIPT/multica-agent-rules-after.txt" 2>&1 || true
-  cmp -s <(pf_without_notices "$RECEIPT/multica-agent-rules-before.txt") \
-         <(pf_without_notices "$RECEIPT/multica-agent-rules-after.txt") \
+  pfctl -a multica-agent -sr > "$RECEIPT/multica-agent-rules-after.txt" 2>&1 \
+    || fail_install 'cannot read multica-agent anchor after pf reload'
+  pf_without_notices "$RECEIPT/multica-agent-rules-before.txt" "$RECEIPT/multica-agent-rules-before.normalized.txt" \
+    || fail_install 'cannot normalize pre-install multica-agent anchor rules'
+  pf_without_notices "$RECEIPT/multica-agent-rules-after.txt" "$RECEIPT/multica-agent-rules-after.normalized.txt" \
+    || fail_install 'cannot normalize post-install multica-agent anchor rules'
+  cmp -s "$RECEIPT/multica-agent-rules-before.normalized.txt" "$RECEIPT/multica-agent-rules-after.normalized.txt" \
     || fail_install 'multica-agent anchor rules changed during this install'
 fi
 
@@ -537,8 +549,12 @@ say 'verify the proxy: still listening on 127.0.0.1 only, and its job process ru
 if [[ $DRY -eq 0 ]]; then
   PROXY_STATE=$(trap - ERR; proxy_listen_state "$PROXY_PORT" "$PROXY_UID") \
     || fail_install "proxy listener changed: $PROXY_STATE"
-  PROXY_PID=$(trap - ERR; launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
-  [[ $PROXY_PID =~ ^[0-9]+$ && $(trap - ERR; ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') == "$PROXY_UID" ]] \
+  PROXY_PID=$(trap - ERR; launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }') \
+    || fail_install 'cannot read proxy job pid'
+  [[ $PROXY_PID =~ ^[0-9]+$ ]] || fail_install 'proxy job pid is invalid'
+  PROXY_PID_UID=$(trap - ERR; ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') \
+    || fail_install 'cannot read proxy job process uid'
+  [[ $PROXY_PID_UID == "$PROXY_UID" ]] \
     || fail_install "the proxy job's process does not run as $PU"
 fi
 say "verify the self-address file is still fresh ($SELF_ADDRS)"

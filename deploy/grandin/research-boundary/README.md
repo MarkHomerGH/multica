@@ -33,7 +33,7 @@ hidden account, `multica-research-proxy`, and is installed here too (see
 | `proxy-listen.sh` | Sourced by install and the proof: reads the proxy port's listeners with `lsof` and accepts only `127.0.0.1:<port>` owned by the proxy account; and checks the self-address file (a regular file, `root:wheel 0644`, `# written` no more than 300 s ago, numeric addresses only, the loopback pair listed). |
 | `install.sh` | Preflight (every source file, both accounts, their paths, the proxy program and venv root-owned, the token file, launchd and pf prerequisites, that the live main pf ruleset is exactly what `/etc/pf.conf` loads, that the proxy program starts under its rendered profile, that no research job is loaded and nothing listens on the proxy port) before any change; then receipts, renders placeholders, installs the anchor and its own `pf.conf` stanza with a guarded reload, verifies the twelve rules, the private table and the self table (and that the `multica-agent` anchor is unchanged), installs both profiles, start step, refresh script and the three plists, makes the self-address dir, bootstraps the pf boot job (and waits up to 30 s until it has written a fresh self-address file), then the proxy (and waits until it listens on loopback only, as its account), then the daemon, and verifies all three jobs, the self-address file and the effective pf before writing `install-complete`. Until then an error trap undoes this attempt with `rollback.sh`. `--dry-run` runs the preflight and parse-checks pf. |
 | `rollback.sh` | Complete receipt: stops the research daemon and the proxy and removes only this boundary's files (the refresh script and the self-address file included) and its pf stanza; an anchor file that existed before that install is put back. Incomplete receipt (no `install-complete`): undoes exactly what that install attempt recorded. |
-| `proof-test.sh` | PASS / FAIL / INCONCLUSIVE for every boundary item in spec section 13, including exactly one research daemon under its launchd job, exactly one research-room runtime, the proxy account under pf (inbound block included), the self-address file and that the proxy runs with it, the proxy's refusals, and (with `--task-token-check`) the task-token main-room denial. |
+| `proof-test.sh` | PASS / FAIL / INCONCLUSIVE for every boundary item in spec section 13, including exactly one research daemon under its launchd job, exactly one research-room runtime, an owner-login read proving the research agent's identity, runtime, model, effort, concurrency and private permission mode before testing the daemon login's read and edit denial, the proxy account under pf (inbound block included), the self-address file and that the proxy runs with it, the proxy's refusals, and (with `--task-token-check`) the task-token main-room denial. |
 | `selftest.sh` | Offline checks, no root: syntax, plist lint, the research profile under `sandbox-exec`, the proxy profile with a venv built as setup builds it (the real program when `RESEARCH_PROXY_SRC` names homer-workspace `src/work_market`, else a stand-in), the pf restore and main-ruleset preflight against a fake `pfctl`, rule shapes, a non-root `pfctl -nvf` parse of the anchor fed to the install verifier, the start-step gate and the proof's order check, the refresh script against a fake `ifconfig` and `pfctl`, the self-address file check against fixtures, the DNS claim, token hygiene, placeholders, the listener check against a fake `lsof`, and the start step's limits reader and in-force writer against fixtures. |
 
 ## How the start step drops privileges, and why it is safe
@@ -135,6 +135,8 @@ the research agent's board record, owned by Mark; the proof test reads them.
 
 ## Operator sequence (Mark's sitting)
 
+The five fixes made during the 2026-12-07 sitting were independently reviewed and repaired.
+
 `R` below is `deploy/grandin` in Mark's main checkout, for example
 `/Users/mark/git-projects/multica-fork/deploy/grandin`. Lines marked
 `homer-admin` run after `su - homer-admin`; only those use `sudo`. `<PORT>`
@@ -189,9 +191,12 @@ Homebrew's `python3.14` is installed (`/opt/homebrew/bin/python3.14`).
    `/api/runtimes/<RUNTIME_ID>` with `{"visibility":"public"}` (200 at the
    2026-12-07 sitting). Then create the agent with Mark's login, permission
    mode private: the research login can then neither read nor edit it.
-7. `homer-admin`: `sudo bash $R/research-boundary/proof-test.sh --main-room <MAIN_ROOM_ID> --research-room <RESEARCH_ROOM_ID>`
-   (add `--agent-id <ID>` if the research room has more than one agent, and
-   `--lan-target <IP:PORT>` for a LAN device that answers on that port).
+7. `homer-admin`: `sudo bash $R/research-boundary/proof-test.sh --main-room <MAIN_ROOM_ID> --research-room <RESEARCH_ROOM_ID> --agent-id <AGENT_ID>`.
+   The private record may be hidden from the daemon's agent list, so pass its
+   ID explicitly. Use `--owner-user <macOS user>` when the owner is not `mark`;
+   the proof runs the root-owned research copy of the CLI (`/usr/local/multica-research/bin/multica`, same build) as that user, read-only, with that user's own login
+   to verify the record. Add `--lan-target <IP:PORT>` for a LAN device that
+   answers on that port.
    (`--postgres-port 54322` if the board's database listens there, as the
    main agent's proof assumes).
    Success before the test card: exit code 3, every line `PASS` (or `INFO`) except

@@ -14,9 +14,14 @@ PROXY_SELF_MAX_AGE=300
 # "<uid> <address:port>" (lsof -F: u is the owner's uid, n the socket name).
 # No listener prints nothing (lsof exits 1 then).
 proxy_listeners() {
-  local port=$1 out
-  out=$("$PROXY_LSOF" -nP -iTCP:"$port" -sTCP:LISTEN -Fun 2>/dev/null) || true
-  /usr/bin/awk '/^u/ { uid = substr($0, 2) } /^n/ { print uid, substr($0, 2) }' <<< "$out"
+  local port=$1 out error_file status=0 error
+  error_file=$(mktemp) || return 1
+  out=$("$PROXY_LSOF" -nP -iTCP:"$port" -sTCP:LISTEN -Fun 2>"$error_file") || status=$?
+  error=$(cat "$error_file") || { rm -f "$error_file"; return 1; }
+  rm -f "$error_file" || return 1
+  # lsof returns 1 with no matches; any diagnostic or other status is an error.
+  [[ -z $error && ( $status -eq 0 || ( $status -eq 1 && -z $out ) ) ]] || return 1
+  /usr/bin/awk '/^u/ { uid = substr($0, 2) } /^n/ { print uid, substr($0, 2) }' <<< "$out" || return 1
 }
 
 # proxy_listen_state PORT UID: prints "ok" (and returns 0) only when at least
@@ -24,9 +29,10 @@ proxy_listeners() {
 # UID. Otherwise prints "none" or "wrong: <uid> <address>; ..." and returns 1.
 proxy_listen_state() {
   local port=$1 uid=$2 lines bad
-  lines=$(proxy_listeners "$port")
+  lines=$(proxy_listeners "$port") || { echo error; return 1; }
   if [[ -z $lines ]]; then echo none; return 1; fi
-  bad=$(/usr/bin/awk -v u="$uid" -v a="127.0.0.1:$port" 'NF && ($1 != u || $2 != a)' <<< "$lines")
+  bad=$(/usr/bin/awk -v u="$uid" -v a="127.0.0.1:$port" 'NF && ($1 != u || $2 != a)' <<< "$lines") \
+    || { echo error; return 1; }
   if [[ -n $bad ]]; then echo "wrong: $(tr '\n' ';' <<< "$bad")"; return 1; fi
   echo ok
 }
@@ -38,7 +44,7 @@ proxy_wait_listening() {
   while :; do
     state=$(proxy_listen_state "$port" "$uid") && { echo "$state"; return 0; }
     if (( waited >= limit )); then echo "$state"; return 1; fi
-    sleep 1
+    sleep 1 || { echo 'poll interrupted'; return 1; }
     waited=$((waited + 1))
   done
 }
@@ -57,7 +63,8 @@ self_addrs_state() {
   if [[ ! -f $file ]]; then echo 'not a regular file'; return 1; fi
   meta=$(/usr/bin/stat -f '%Su:%Sg %Lp' "$file" 2>/dev/null) || { echo unreadable; return 1; }
   if [[ $meta != "$PROXY_SELF_OWNER 644" ]]; then echo "owner and mode are $meta, not $PROXY_SELF_OWNER 644"; return 1; fi
-  now=$(/bin/date +%s)
+  now=$(/bin/date +%s) || { echo 'cannot read clock'; return 1; }
+  [[ $now =~ ^[0-9]+$ ]] || { echo 'invalid clock'; return 1; }
   /usr/bin/awk -v now="$now" -v min="$not_before" -v maxage="$PROXY_SELF_MAX_AGE" '
     NR == 1 {
       if ($0 !~ /^# written [0-9]+$/) { why = "first line is not \"# written <unix epoch>\""; exit }
@@ -90,7 +97,7 @@ self_addrs_wait() {
   while :; do
     state=$(self_addrs_state "$file" "$not_before") && { echo "$state"; return 0; }
     if (( waited >= limit )); then echo "$state"; return 1; fi
-    sleep 1
+    sleep 1 || { echo 'poll interrupted'; return 1; }
     waited=$((waited + 1))
   done
 }

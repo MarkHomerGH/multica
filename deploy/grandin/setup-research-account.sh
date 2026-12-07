@@ -268,12 +268,27 @@ for pair in "UserShell:/usr/bin/false" "NFSHomeDirectory:/var/empty" "PrimaryGro
   key=${pair%%:*}; want=${pair#*:}
   if [[ $(dsattr "$key") == "$want" ]]; then echo "OK    $PU $key $want"; else echo "FAIL  $PU $key is '$(dsattr "$key")', expected '$want'"; FAILS=$((FAILS+1)); fi
 done
-# dscl exits 0 with "No such key" on stderr for a missing attribute, so test the output.
-if dscl . -read /Users/$PU AuthenticationAuthority 2>/dev/null | grep -q 'AuthenticationAuthority:'; then
-  echo "FAIL  $PU has an AuthenticationAuthority (a password login)"; FAILS=$((FAILS+1))
-else
-  echo "ABSENT $PU password login"
-fi
+# dscl may exit 0 even for a missing key. Its stderr is part of this proof.
+authentication_authority_state() {
+  local user=$1 output error_file status=0 error
+  error_file=$(mktemp) || return 2
+  output=$(dscl . -read "/Users/$user" AuthenticationAuthority 2>"$error_file") || status=$?
+  error=$(cat "$error_file") || { rm -f "$error_file"; return 2; }
+  rm -f "$error_file" || return 2
+  if [[ $status -eq 0 && -z $error && $output == AuthenticationAuthority:* ]]; then
+    echo present; return 0
+  fi
+  if [[ -z $output && $error == 'No such key: AuthenticationAuthority' ]]; then
+    echo absent; return 0
+  fi
+  echo error; return 2
+}
+AA_STATE=$(authentication_authority_state "$PU") || AA_STATE=error
+case $AA_STATE in
+  absent) echo "ABSENT $PU password login" ;;
+  present) echo "FAIL  $PU has an AuthenticationAuthority (a password login)"; FAILS=$((FAILS+1)) ;;
+  *) echo "FAIL  cannot verify $PU AuthenticationAuthority"; FAILS=$((FAILS+1)) ;;
+esac
 if [[ $(stat -f '%Su %Lp' /var/empty) =~ ^root\ (755|555|711|511)$ ]]; then
   echo "OK    /var/empty $(stat -f '%Su:%Sg %Lp' /var/empty)"
 else

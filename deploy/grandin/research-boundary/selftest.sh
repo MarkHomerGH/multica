@@ -650,10 +650,10 @@ extract_sq() { awk -v n="$1" 'index($0, n "=\x27") == 1 { on = 1; sub("^" n "=\x
 PROC_TREE=$(extract_sq PROC_TREE "$PROOF")
 expect 'proof process-tree helper extracted and compiles' "$PY" -I -c 'import sys; assert sys.argv[1]; compile(sys.argv[1], "tree", "exec")' "$PROC_TREE"
 RUNTIME_SUMMARY=$(extract_sq RUNTIME_SUMMARY "$PROOF")
-printf '%s' '{"runtimes": [{"provider": "claude", "status": "online", "daemon_id": "d-1"}]}' > "$WORK/rt1.json"
-printf '%s' '[{"provider": "claude", "status": "online", "daemon_id": "d-1"}, {"provider": "claude", "status": "offline", "daemon_id": "d-2"}]' > "$WORK/rt2.json"
-expect 'runtime summary: one runtime' test "$("$PY" -I -c "$RUNTIME_SUMMARY" "$WORK/rt1.json")" = '1 1 claude d-1'
-expect 'runtime summary: a second daemon id shows' test "$("$PY" -I -c "$RUNTIME_SUMMARY" "$WORK/rt2.json")" = '2 1 claude d-1,d-2'
+printf '%s' '{"runtimes": [{"provider": "claude", "status": "online", "daemon_id": "d-1", "id": "r-1"}]}' > "$WORK/rt1.json"
+printf '%s' '[{"provider": "claude", "status": "online", "daemon_id": "d-1", "id": "r-1"}, {"provider": "claude", "status": "offline", "daemon_id": "d-2", "id": "r-2"}]' > "$WORK/rt2.json"
+expect 'runtime summary: one runtime' test "$("$PY" -I -c "$RUNTIME_SUMMARY" "$WORK/rt1.json")" = '1 1 claude d-1 r-1'
+expect 'runtime summary: a second daemon id shows' test "$("$PY" -I -c "$RUNTIME_SUMMARY" "$WORK/rt2.json")" = '2 1 claude d-1,d-2 r-1,r-2'
 README=$HERE/README.md
 expect 'README has a Known residual risk section' grep -Fxq '## Known residual risk' "$README"
 RESIDUAL=$(sed -n '/^## Known residual risk$/,/^## /p' "$README")
