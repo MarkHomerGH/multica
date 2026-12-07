@@ -493,7 +493,7 @@ run launchctl bootstrap system "$BOOT_PLIST"
 confirm_service_loaded "$BOOT_LABEL" || fail_install "system/$BOOT_LABEL not loaded"
 say "wait up to ${SELF_ADDRS_WAIT}s: $SELF_ADDRS written by the pf boot job since it started, root:wheel 0644, not a symlink, lists 127.0.0.1 and ::1"
 if [[ $DRY -eq 0 ]]; then
-  SELF_STATE=$(self_addrs_wait "$SELF_ADDRS" "$BOOT_STARTED" "$SELF_ADDRS_WAIT") \
+  SELF_STATE=$(trap - ERR; self_addrs_wait "$SELF_ADDRS" "$BOOT_STARTED" "$SELF_ADDRS_WAIT") \
     || fail_install "the pf boot job did not write a fresh $SELF_ADDRS ($SELF_STATE); see $LOG_DIR/pf-boot.log"
   cp -p "$SELF_ADDRS" "$RECEIPT/self-addrs.txt"
   echo "self-address file: $SELF_STATE (ok, age seconds, addresses, non-loopback)"
@@ -507,7 +507,7 @@ run launchctl bootstrap system "$PROXY_PLIST"
 confirm_service_loaded "$PROXY_LABEL" || fail_install "system/$PROXY_LABEL not loaded"
 say "wait up to ${PROXY_LISTEN_WAIT}s: every listener on TCP $PROXY_PORT is 127.0.0.1:$PROXY_PORT owned by $PU (lsof)"
 if [[ $DRY -eq 0 ]]; then
-  PROXY_STATE=$(proxy_wait_listening "$PROXY_PORT" "$PROXY_UID" "$PROXY_LISTEN_WAIT") \
+  PROXY_STATE=$(trap - ERR; proxy_wait_listening "$PROXY_PORT" "$PROXY_UID" "$PROXY_LISTEN_WAIT") \
     || fail_install "proxy not listening on 127.0.0.1:$PROXY_PORT only as $PU ($PROXY_STATE); see $PROXY_OUT_LOG"
   echo "proxy: listening on 127.0.0.1:$PROXY_PORT only, as $PU"
 fi
@@ -535,15 +535,15 @@ confirm_service_loaded "$PROXY_LABEL" || fail_install "system/$PROXY_LABEL not l
 confirm_service_loaded "$LABEL" || fail_install "system/$LABEL not loaded"
 say 'verify the proxy: still listening on 127.0.0.1 only, and its job process runs as the proxy account'
 if [[ $DRY -eq 0 ]]; then
-  PROXY_STATE=$(proxy_listen_state "$PROXY_PORT" "$PROXY_UID") \
+  PROXY_STATE=$(trap - ERR; proxy_listen_state "$PROXY_PORT" "$PROXY_UID") \
     || fail_install "proxy listener changed: $PROXY_STATE"
-  PROXY_PID=$(launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
-  [[ $PROXY_PID =~ ^[0-9]+$ && $(ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') == "$PROXY_UID" ]] \
+  PROXY_PID=$(trap - ERR; launchctl print "system/$PROXY_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+  [[ $PROXY_PID =~ ^[0-9]+$ && $(trap - ERR; ps -o uid= -p "$PROXY_PID" 2>/dev/null | tr -d ' ') == "$PROXY_UID" ]] \
     || fail_install "the proxy job's process does not run as $PU"
 fi
 say "verify the self-address file is still fresh ($SELF_ADDRS)"
 if [[ $DRY -eq 0 ]]; then
-  SELF_STATE=$(self_addrs_state "$SELF_ADDRS" "$BOOT_STARTED") \
+  SELF_STATE=$(trap - ERR; self_addrs_state "$SELF_ADDRS" "$BOOT_STARTED") \
     || fail_install "self-address file not in order: $SELF_STATE"
 fi
 say 'verify effective pf: enabled, main ruleset references the anchor, anchor rules, private table and self table verify'
