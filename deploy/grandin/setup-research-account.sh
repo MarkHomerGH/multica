@@ -268,7 +268,8 @@ for pair in "UserShell:/usr/bin/false" "NFSHomeDirectory:/var/empty" "PrimaryGro
   key=${pair%%:*}; want=${pair#*:}
   if [[ $(dsattr "$key") == "$want" ]]; then echo "OK    $PU $key $want"; else echo "FAIL  $PU $key is '$(dsattr "$key")', expected '$want'"; FAILS=$((FAILS+1)); fi
 done
-if dscl . -read /Users/$PU AuthenticationAuthority >/dev/null 2>&1; then
+# dscl exits 0 with "No such key" on stderr for a missing attribute, so test the output.
+if dscl . -read /Users/$PU AuthenticationAuthority 2>/dev/null | grep -q 'AuthenticationAuthority:'; then
   echo "FAIL  $PU has an AuthenticationAuthority (a password login)"; FAILS=$((FAILS+1))
 else
   echo "ABSENT $PU password login"
