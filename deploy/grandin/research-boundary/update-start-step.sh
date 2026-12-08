@@ -15,6 +15,9 @@ INSTALL_GROUP=${INSTALL_GROUP:-wheel}
 LABEL=com.markhomer.multica-research-daemon
 PLIST=${DAEMON_PLIST:-/Library/LaunchDaemons/$LABEL.plist}
 WAIT_SECONDS=${WAIT_SECONDS:-60}
+GONE_WAIT_SECONDS=${GONE_WAIT_SECONDS:-30}
+BOOTSTRAP_TRIES=${BOOTSTRAP_TRIES:-5}
+SLEEP=${SLEEP:-sleep}
 DRY=0
 
 [[ $# -eq 0 || ( $# -eq 1 && $1 == --dry-run ) ]] || {
@@ -130,7 +133,24 @@ bootout() {
   echo 'could not stop the daemon job' >&2
   return 1
 }
-bootstrap() { "$LAUNCHCTL" bootstrap system "$PLIST" >/dev/null 2>&1; }
+wait_for_gone() {
+  local elapsed=0
+  while "$LAUNCHCTL" print "system/$LABEL" >/dev/null 2>&1; do
+    (( elapsed == GONE_WAIT_SECONDS )) && return 1
+    "$SLEEP" 1
+    elapsed=$((elapsed + 1))
+  done
+}
+bootstrap() {
+  local attempt output=''
+  for (( attempt=1; attempt<=BOOTSTRAP_TRIES; attempt++ )); do
+    if output=$("$LAUNCHCTL" bootstrap system "$PLIST" 2>&1); then return 0; fi
+    (( attempt == BOOTSTRAP_TRIES )) || "$SLEEP" 2
+  done
+  output=${output%%$'\n'*}
+  echo "launchctl bootstrap said: ${output:0:200}" >&2
+  return 1
+}
 wait_for_pid() {
   local elapsed=0 output
   while (( elapsed <= WAIT_SECONDS )); do
@@ -148,7 +168,7 @@ restore_old() {
     echo "$reason; could not restore the old start step" >&2
     exit 1
   fi
-  if ! bootout || ! bootstrap; then
+  if ! bootout || ! wait_for_gone || ! bootstrap; then
     echo "$reason; old start step was restored, but the daemon restart failed" >&2
     exit 1
   fi
@@ -157,7 +177,7 @@ restore_old() {
 }
 
 if ! atomic_install "$RECEIPT/new"; then restore_old 'could not install the new start step'; fi
-if ! bootout; then restore_old 'could not stop the daemon job'; fi
+if ! bootout || ! wait_for_gone; then restore_old 'could not stop the daemon job'; fi
 if ! bootstrap; then restore_old 'could not start the daemon job'; fi
 if ! wait_for_pid; then restore_old 'daemon did not report a running pid within 60 seconds'; fi
 

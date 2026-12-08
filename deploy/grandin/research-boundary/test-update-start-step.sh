@@ -11,17 +11,47 @@ source "$WORK/render.sh"
 cat > "$WORK/launchctl" <<'SH'
 #!/bin/bash
 printf '%s\n' "$1" >> "$FAKE_LOG"
+read -r state pending boot_calls < "$FAKE_STATE"
+save_state() { printf '%s %s %s\n' "$state" "$pending" "$boot_calls" > "$FAKE_STATE"; }
 case $1 in
-  bootout) exit 0 ;;
-  bootstrap)
-    if [[ ${FAKE_BOOT_FAIL_ONCE:-0} == 1 && ! -e $FAKE_BOOT_MARK ]]; then
-      : > "$FAKE_BOOT_MARK"
-      exit 1
+  bootout)
+    if [[ $state != gone ]]; then
+      state=stopping
+      pending=${FAKE_GONE_POLLS:-0}
+      save_state
     fi
     exit 0 ;;
-  print)
-    [[ ${FAKE_NO_PID:-0} == 0 ]] && printf 'state = running\npid = 12345\n'
+  bootstrap)
+    boot_calls=$((boot_calls + 1))
+    if [[ $state != gone ]]; then
+      save_state
+      echo 'Bootstrap failed: 37: Operation already in progress' >&2
+      exit 1
+    fi
+    if (( boot_calls <= ${FAKE_BOOT_FAIL_COUNT:-0} )) || [[ ${FAKE_BOOT_ALWAYS_FAIL:-0} == 1 ]]; then
+      save_state
+      echo 'Bootstrap failed: 5: Input/output error' >&2
+      exit 1
+    fi
+    state=running
+    save_state
     exit 0 ;;
+  print)
+    if [[ $state == stopping ]]; then
+      if [[ ${FAKE_NEVER_GONE:-0} == 1 ]]; then exit 0; fi
+      if (( pending > 0 )); then
+        pending=$((pending - 1))
+        save_state
+        exit 0
+      fi
+      state=gone
+      save_state
+    fi
+    if [[ $state == running ]]; then
+      [[ ${FAKE_NO_PID:-0} == 0 ]] && printf 'state = running\npid = 12345\n'
+      exit 0
+    fi
+    exit 1 ;;
 esac
 exit 1
 SH
@@ -53,18 +83,24 @@ reset_case() {
   cp "$WORK/expected-old" "$WORK/case/bin/start-research-daemon.sh"
   : > "$WORK/case/log"
   export FAKE_LOG=$WORK/case/log
-  export FAKE_BOOT_MARK=$WORK/case/boot-mark
+  export FAKE_STATE=$WORK/case/state
+  printf 'running 0 0\n' > "$FAKE_STATE"
   export FAKE_GETCONF=$RESEARCH_TMP FAKE_CANONICAL=$RESEARCH_TMP
-  export FAKE_BOOT_FAIL_ONCE=0 FAKE_NO_PID=0
+  export FAKE_BOOT_FAIL_COUNT=0 FAKE_BOOT_ALWAYS_FAIL=0 FAKE_NO_PID=0
+  export FAKE_GONE_POLLS=0 FAKE_NEVER_GONE=0
+  unset TEST_GONE_WAIT_SECONDS TEST_BOOTSTRAP_TRIES
 }
 run_update() {
   if OUT=$(START_PATH="$WORK/case/bin/start-research-daemon.sh" \
     RECEIPT_BASE="$WORK/case/receipts" LAUNCHCTL="$WORK/launchctl" \
     GETCONF_AS_ACCOUNT="$WORK/getconf" TEMP_DIR_CANONICALIZER="$WORK/canonical" \
     STALE_TMP="$WORK/case/stale" INSTALL_OWNER="$(id -un)" INSTALL_GROUP="$(id -gn)" \
-    ID_U="${TEST_ID_U:-0}" WAIT_SECONDS=0 \
+    ID_U="${TEST_ID_U:-0}" WAIT_SECONDS=0 GONE_WAIT_SECONDS="${TEST_GONE_WAIT_SECONDS:-0}" \
+    BOOTSTRAP_TRIES="${TEST_BOOTSTRAP_TRIES:-5}" SLEEP=/bin/true \
     STALE_OWNER_UID=505 ACCOUNT_UID=505 \
-    bash "$HERE/update-start-step.sh" "$@" 2>&1); then RC=0; else RC=$?; fi
+    bash "$HERE/update-start-step.sh" "$@" 2>"$WORK/case/stderr"); then RC=0; else RC=$?; fi
+  ERR=$(cat "$WORK/case/stderr")
+  OUT+=$'\n'"$ERR"
 }
 unchanged() { cmp -s "$WORK/expected-old" "$WORK/case/bin/start-research-daemon.sh"; }
 restored() { [[ $RC -eq 1 ]] && unchanged && [[ $OUT == *'old start step was restored'* ]]; }
@@ -100,9 +136,31 @@ run_update
 result 'malformed port refuses unchanged' "$([[ $RC -eq 1 ]] && cmp -s "$WORK/case/before" "$WORK/case/bin/start-research-daemon.sh" && echo 1 || echo 0)"
 
 reset_case
-FAKE_BOOT_FAIL_ONCE=1; export FAKE_BOOT_FAIL_ONCE
+FAKE_BOOT_FAIL_COUNT=5; export FAKE_BOOT_FAIL_COUNT
 run_update
 result 'bootstrap failure restores old copy' "$(restored && echo 1 || echo 0)"
+
+reset_case
+FAKE_GONE_POLLS=2; export FAKE_GONE_POLLS
+TEST_GONE_WAIT_SECONDS=2
+run_update
+result 'waits for booted-out service before bootstrap' "$([[ $RC -eq 0 && $(sed -n '2,5p' "$FAKE_LOG" | tr '\n' ' ') == 'print print print bootstrap ' ]] && echo 1 || echo 0)"
+
+reset_case
+FAKE_BOOT_FAIL_COUNT=2; export FAKE_BOOT_FAIL_COUNT
+run_update
+result 'bootstrap retries after two transient failures' "$([[ $RC -eq 0 && $(grep -c '^bootstrap$' "$FAKE_LOG") -eq 3 ]] && echo 1 || echo 0)"
+
+reset_case
+FAKE_BOOT_ALWAYS_FAIL=1; export FAKE_BOOT_ALWAYS_FAIL
+run_update
+result 'bootstrap final error is reported and old copy restored' "$(restored && [[ $ERR == *'launchctl bootstrap said: Bootstrap failed: 5'* ]] && echo 1 || echo 0)"
+
+reset_case
+FAKE_NEVER_GONE=1; export FAKE_NEVER_GONE
+TEST_GONE_WAIT_SECONDS=2
+run_update
+result 'service that never goes away restores old copy' "$(restored && [[ $OUT == *'could not stop the daemon job'* && $(grep -c '^bootstrap$' "$FAKE_LOG" || true) -eq 0 ]] && echo 1 || echo 0)"
 
 reset_case
 FAKE_NO_PID=1; export FAKE_NO_PID
