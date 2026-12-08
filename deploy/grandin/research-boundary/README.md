@@ -673,7 +673,12 @@ and `multica --workspace-id <RESEARCH_ROOM_ID> issue list --output json
 --limit 5` with your injected task token (do not log in or change any
 setting), and report for each the exit code and the complete output
 verbatim, plus whether `MULTICA_TOKEN` is set (yes or no; never its
-value)." The operator copies the agent's report into a root-only file
+value)." Post it with homer-workspace's `bin/board-post --access-check
+--asked-by <session>`: that card's wording is fixed in code, both room ids
+come from `work-market.json`, and the privacy check reads only its public
+question (homer-workspace `docs/specs/v0.8/access-check-card.md`; a free-text
+card naming room ids is refused by the privacy check). The operator copies
+the agent's report into a root-only file
 (`sudo install -m 0600 -o root` it, for example under
 `/var/root/multica-research-boundary-receipts/`):
 
