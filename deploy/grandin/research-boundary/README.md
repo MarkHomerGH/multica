@@ -435,6 +435,12 @@ on that token.
   **both** proof tests: `agent-boundary/proof-test.sh` and
   `research-boundary/proof-test.sh`. Re-run `setup-research-account.sh` with
   a stage dir to replace the research binaries; it is idempotent.
+- **Start-step update.** From `homer-admin`, run
+  `sudo bash $R/research-boundary/update-start-step.sh`, then run
+  `sudo bash $R/research-boundary/proof-test.sh`
+  with the same room arguments as the install proof. `CLAUDE_CODE_TMPDIR`
+  points Claude at the account's private temp directory because its default
+  `/tmp/claude-<uid>` is outside the sandbox's writable roots.
 - **Proxy re-vendor** (when homer-agents ships TASK-81 or TASK-82 and
   homer-workspace takes the new `tunnel_core.py` or proxy program):
   1. `mark`: re-stage the `proxy/` folder from homer-workspace

@@ -290,6 +290,8 @@ export MULTICA_DAEMON_AUTO_RELOAD=false
 export MULTICA_CLAUDE_PATH=$BIN/claude
 export CLAUDE_CONFIG_DIR=$H/.claude
 export DISABLE_AUTOUPDATER=1
+# Claude's default /tmp/claude-<uid> is outside the sandbox's writable roots; the account's private temp dir is TMP in the profile.
+export CLAUDE_CODE_TMPDIR=$RESEARCH_TMP
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export HTTPS_PROXY=http://127.0.0.1:$PROXY_PORT
 export HTTP_PROXY=http://127.0.0.1:$PROXY_PORT

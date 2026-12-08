@@ -338,7 +338,20 @@ check 'daemon argv has --max-concurrent-tasks 2' success argv_has '--max-concurr
 check 'start step sets MULTICA_DAEMON_AUTO_UPDATE=false' success grep -Fxq 'export MULTICA_DAEMON_AUTO_UPDATE=false' "$START"
 check 'start step sets MULTICA_DAEMON_AUTO_RELOAD=false' success grep -Fxq 'export MULTICA_DAEMON_AUTO_RELOAD=false' "$START"
 check 'start step sets DISABLE_AUTOUPDATER=1 for claude' success grep -Fxq 'export DISABLE_AUTOUPDATER=1' "$START"
+check 'start step points Claude temp files at the account temp dir (CLAUDE_CODE_TMPDIR)' success grep -Fxq 'export CLAUDE_CODE_TMPDIR=$RESEARCH_TMP' "$START"
 check 'start step pins the claude binary' success grep -Fxq 'export MULTICA_CLAUDE_PATH=$BIN/claude' "$START"
+if [[ -z $DAEMON_PID ]]; then
+  inconclusive 'running daemon CLAUDE_CODE_TMPDIR (no daemon pid)'
+elif DAEMON_ENV=$(ps -E -ww -o command= -p "$DAEMON_PID" 2>/dev/null); then
+  if [[ " $DAEMON_ENV " == *" CLAUDE_CODE_TMPDIR=$RESEARCH_TMP "* ]]; then
+    pass 'running daemon has CLAUDE_CODE_TMPDIR'
+  else
+    fail 'running daemon lacks CLAUDE_CODE_TMPDIR (restart the daemon with update-start-step.sh)'
+  fi
+else
+  inconclusive 'running daemon CLAUDE_CODE_TMPDIR (environment cannot be read)'
+fi
+unset DAEMON_ENV
 
 # Minutes in force: file written by the start step, matched against the daemon.
 IN_FORCE_MINUTES=''
