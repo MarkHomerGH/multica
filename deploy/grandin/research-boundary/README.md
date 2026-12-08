@@ -715,9 +715,14 @@ research agent record still applies to claims.
   process owned by the account, that it is the launchd job's process (or
   descends from it), that every process the account owns descends from that
   job, and exactly one runtime in the research room, online, with this
-  machine's daemon id. A second daemon with its own daemon id adds a runtime
-  row; one that reuses the machine id merges into the same row, so the
-  process lines are the main detector. Separately, the homer-workspace bridge
+  machine's daemon id. The only processes exempt from the job-tree check are
+  one each of macOS's launchd-parented `/usr/sbin/distnoted agent`,
+  `/usr/sbin/cfprefsd agent`, `/usr/libexec/lsd`, and `/usr/libexec/secd`:
+  each must have exactly those arguments and its matching executable path;
+  duplicate helpers of the same kind are not exempt.
+  A second daemon with its own daemon id adds a runtime row; one that reuses
+  the machine id merges into the same row, so the process lines are the main
+  detector. Separately, the homer-workspace bridge
   runs the same kind of check every 5 minutes (built in homer-workspace, not
   here) and raises a Desk card.
 - **What clears it:** a restart of the research daemon (the restart line

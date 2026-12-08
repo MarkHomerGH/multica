@@ -113,17 +113,18 @@ rc=0; got=$(source "$TMP/listener-preflight.sh") || rc=$?
 case_result 'preflight rejects occupied listener' "$([[ $rc -ne 0 && $got == *'something already listens'* ]] && echo 1 || echo 0)"
 
 # Execute the exact embedded classifier with synthetic ps output and a fake
-# libproc. Its args match distnoted, while proc_pidpath reports a wrong binary.
+# libproc, including per-pid executable paths for mixed helper cases.
 sed -n "/^PROC_TREE='/,/^print(len(daemons)/p" "$HERE/proof-test.sh" | sed "1s/^PROC_TREE='//; \$s/'\$//" > "$TMP/proc-tree.py"
 cat > "$TMP/proc-case.py" <<'PY'
 import ctypes, os, subprocess, sys
 class Result:
     stdout = os.environ['FAKE_PS']
 subprocess.run = lambda *a, **kw: Result()
+exe_map = dict(item.split('=', 1) for item in os.environ.get('FAKE_EXE_MAP', '').split(',') if item)
 class Lib:
     def __init__(self):
         def path(pid, buf, size):
-            value = os.environ['FAKE_EXE'].encode()
+            value = exe_map.get(str(pid), os.environ['FAKE_EXE']).encode()
             if not value:
                 return 0
             ctypes.memmove(buf, value + b'\0', len(value) + 1)
@@ -131,10 +132,10 @@ class Lib:
         self.proc_pidpath = path
 ctypes.CDLL = lambda path: Lib()
 sys.argv_file = sys.argv[1]
-sys.argv = ['proc-tree', '501', '900']
+sys.argv = ['proc-tree', '501', '900'] + ([os.environ['FAKE_HELPERS_FILE']] if 'FAKE_HELPERS_FILE' in os.environ else [])
 exec(compile(open(sys.argv_file).read(), sys.argv_file, 'exec'))
 PY
-FAKE_PS='77 1 501 /usr/sbin/distnoted agent'; FAKE_EXE=/tmp/fake; export FAKE_PS FAKE_EXE
+FAKE_PS='77 1 501 /usr/sbin/distnoted agent'; FAKE_EXE=/tmp/fake; FAKE_EXE_MAP=''; export FAKE_PS FAKE_EXE FAKE_EXE_MAP
 got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
 case_result 'fake distnoted executable is outside tree' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
 FAKE_EXE=/usr/sbin/distnoted; export FAKE_EXE
@@ -146,6 +147,36 @@ case_result 'two genuine distnoted processes are outside' "$([[ $got == '0 - 0 2
 FAKE_PS='77 1 501 /usr/sbin/distnoted agent'; FAKE_EXE=''; export FAKE_PS FAKE_EXE
 got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
 case_result 'unreadable distnoted executable is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+
+FAKE_PS=$'77 1 501 /usr/sbin/distnoted agent\n78 1 501 /usr/sbin/cfprefsd agent\n79 1 501 /usr/libexec/lsd\n80 1 501 /usr/libexec/secd'
+FAKE_EXE_MAP='77=/usr/sbin/distnoted,78=/usr/sbin/cfprefsd,79=/usr/libexec/lsd,80=/usr/libexec/secd'
+FAKE_HELPERS_FILE="$TMP/system-helpers"; export FAKE_PS FAKE_EXE_MAP FAKE_HELPERS_FILE
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'all four genuine helpers are exempt' "$([[ $got == '0 - 0 0 4 4' && $(cat "$FAKE_HELPERS_FILE") == '/usr/sbin/distnoted agent, /usr/sbin/cfprefsd agent, /usr/libexec/lsd, /usr/libexec/secd' ]] && echo 1 || echo 0)"
+unset FAKE_HELPERS_FILE
+
+FAKE_PS='78 1 501 /usr/sbin/cfprefsd agent'; FAKE_EXE_MAP='78=/usr/sbin/distnoted'; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'cfprefsd with wrong executable is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+FAKE_PS='79 1 501 /usr/libexec/lsd --extra'; FAKE_EXE_MAP='79=/usr/libexec/lsd'; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'lsd with extra arguments is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+FAKE_PS='80 2 501 /usr/libexec/secd'; FAKE_EXE_MAP='80=/usr/libexec/secd'; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'secd with parent other than launchd is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+FAKE_PS=$'79 1 501 /usr/libexec/lsd\n80 1 501 /usr/libexec/secd\n81 1 501 /usr/libexec/secd'
+FAKE_EXE_MAP='79=/usr/libexec/lsd,80=/usr/libexec/secd,81=/usr/libexec/secd'; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'two secd are outside while one lsd is exempt' "$([[ $got == '0 - 0 2 3 1' ]] && echo 1 || echo 0)"
+FAKE_PS='82 1 501 /usr/libexec/xpcproxy'; FAKE_EXE_MAP='82=/usr/libexec/xpcproxy'; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'unknown launchd helper is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+FAKE_PS='78 1 501 /usr/sbin/cfprefsd agent'; FAKE_EXE_MAP='78='; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'unreadable cfprefsd executable is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
+FAKE_PS='80 1 501 /usr/libexec/secd --evil'; FAKE_EXE_MAP='80=/usr/libexec/secd'; export FAKE_PS FAKE_EXE_MAP
+got=$(python3 "$TMP/proc-case.py" "$TMP/proc-tree.py")
+case_result 'secd prefix with extra argument is outside' "$([[ $got == '0 - 0 1 1 0' ]] && echo 1 || echo 0)"
 
 case_result 'real libproc proc_pidpath resolves this process' "$(python3 - <<'PY'
 import ctypes, os

@@ -281,14 +281,28 @@ def is_daemon(args):
 mine = [p for p, v in procs.items() if v[1] == uid]
 daemons = sorted(p for p in mine if is_daemon(procs[p][2]))
 inside = [p for p in daemons if descends(p)]
-# macOS itself starts one per-user notification helper for an active account:
-# exactly "/usr/sbin/distnoted agent", parented by launchd (pid 1). Not agent code.
-system = [p for p in mine if procs[p][0] == 1 and procs[p][2] == "/usr/sbin/distnoted agent" and executable_path(p) == "/usr/sbin/distnoted"]
-if len(system) != 1:
-    system = []
+# Apple on-demand per-user services (notification, preferences, app registry,
+# security) use SIP-protected paths and are never agent code. Any other process
+# outside the job tree still fails.
+helpers = {
+    "/usr/sbin/distnoted agent": "/usr/sbin/distnoted",
+    "/usr/sbin/cfprefsd agent": "/usr/sbin/cfprefsd",
+    "/usr/libexec/lsd": "/usr/libexec/lsd",
+    "/usr/libexec/secd": "/usr/libexec/secd",
+}
+system = []
+system_args = []
+for args, path in helpers.items():
+    matches = [p for p in mine if procs[p][2] == args]
+    if len(matches) == 1 and procs[matches[0]][0] == 1 and executable_path(matches[0]) == path:
+        system.append(matches[0])
+        system_args.append(args)
+if len(sys.argv) > 3:
+    with open(sys.argv[3], "w") as helper_file:
+        helper_file.write(", ".join(system_args))
 outside = [p for p in mine if not descends(p) and p not in system]
 print(len(daemons), ",".join(map(str, daemons)) or "-", len(inside), len(outside), len(mine), len(system))'
-read -r D_COUNT D_PIDS D_INSIDE OUTSIDE_N MINE_N SYSTEM_N < <("$PY" -I -c "$PROC_TREE" "$RESEARCH_UID" "$JOB_PID" 2>/dev/null || echo 'x - 0 x x 0')
+read -r D_COUNT D_PIDS D_INSIDE OUTSIDE_N MINE_N SYSTEM_N < <("$PY" -I -c "$PROC_TREE" "$RESEARCH_UID" "$JOB_PID" "$SCRATCH/system-helpers" 2>/dev/null || echo 'x - 0 x x 0')
 if [[ $JOB_PID -gt 0 ]]; then pass "launchd job has a pid ($JOB_PID)"; else fail 'launchd job has no pid (daemon not running)'; fi
 if [[ $D_COUNT == 1 ]]; then
   pass "exactly one multica daemon process owned by $U (pid $D_PIDS)"
@@ -305,7 +319,7 @@ if [[ $OUTSIDE_N == 0 ]]; then
 else
   fail "$OUTSIDE_N of $MINE_N $U processes run outside the launchd job's tree (restart the daemon to clear them)"
 fi
-[[ ${SYSTEM_N:-0} == 0 ]] || echo "INFO $SYSTEM_N macOS notification helper (/usr/sbin/distnoted agent, started by launchd) runs as $U; not counted"
+[[ ${SYSTEM_N:-0} == 0 ]] || echo "INFO $SYSTEM_N macOS per-user helper(s) started by launchd run as $U ($(cat "$SCRATCH/system-helpers")); not counted"
 DAEMON_PID=''
 if [[ $D_COUNT == 1 && $D_INSIDE == 1 ]]; then DAEMON_PID=$D_PIDS; fi
 if [[ -z $DAEMON_PID ]]; then
