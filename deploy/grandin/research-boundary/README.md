@@ -446,7 +446,11 @@ on that token.
   1. `mark`: re-stage the `proxy/` folder from homer-workspace
      `src/work_market/` exactly as in operator step 2, plus a fresh
      `daemon-token` (setup needs one on every run and deletes it after login)
-     and the current `multica` and `claude`.
+     and the current `multica` and `claude`. The research login's address
+     has no inbox, so do not mint a new token: as `homer-admin`, copy the
+     account's own current login, never printing it (done 2026-12-09):
+     `sudo sh -c 'umask 077; /usr/bin/plutil -extract token raw -o - /Users/multica-research/.multica/config.json > /Users/mark/.local/share/multica-research-stage/daemon-token && chown mark:staff /Users/mark/.local/share/multica-research-stage/daemon-token && head -c 4 /Users/mark/.local/share/multica-research-stage/daemon-token; echo'`
+     (prints only `mul_`). Setup then signs in again with the same token.
   2. `homer-admin`: `sudo bash $R/setup-research-account.sh /Users/mark/.local/share/multica-research-stage`.
      It checks and compiles the new files before changing anything, then
      replaces the whole `app/` directory and writes a new `app.sha256`.
